@@ -1,6 +1,6 @@
 {
   "name": "@leonchan2840/dsh-quick-model-panel",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "license": "MIT",
   "type": "module",
   "description": "Keep favorite models, reasoning effort and agent teams in one persistent DSH panel, with fewer menu clicks and less scrolling.",
@@ -9,7 +9,7 @@
   "homepage": "https://github.com/leonchan2840/dsh-quick-model-panel#readme",
   "bugs": { "url": "https://github.com/leonchan2840/dsh-quick-model-panel/issues" },
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
-  "engines": { "dsh": "0.2.2-rc.3" },
+  "engines": { "dsh": "^0.2.2-rc.3 || ^0.3.0-rc.2" },
   "exports": { ".": "./index.js", "./client": "./client.js", "./package.json": "./package.json", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
   "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "LICENSE", "SECURITY.md", "docs/images/*.jpg", "build.cjs", "src", "test"],
   "scripts": { "build": "node build.cjs", "test": "node --test" },

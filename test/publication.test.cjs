@@ -39,6 +39,16 @@ test('build reads the manifest name instead of baking a local package scope into
   assert.ok(!result.includes('@local/dsh-quick-model-panel'));
 });
 
+test('README separates GitHub distribution from the available npm release', () => {
+  const readme = read('README.md');
+  assert.ok(readme.includes(`refs/tags/v${pkg.version}.zip`));
+  assert.ok(readme.includes('### 从 npm 安装（1.3.0）'));
+  assert.ok(readme.includes(`dsh plugin --profile desktop add ${pkg.name}@1.3.0`));
+  // npm 已公开的 1.3.0 不可被本地候选覆盖，避免把尚未发布的版本写成安装命令。
+  assert.ok(!readme.includes(`dsh plugin --profile desktop add ${pkg.name}@${pkg.version}`));
+  assert.ok(!readme.includes('当前公开版本 1.2.1'));
+});
+
 test('release includes real screenshot resources and no installation lifecycle scripts', () => {
   assert.equal(pkg.publishConfig.access, 'public');
   assert.equal(pkg.publishConfig.registry, 'https://registry.npmjs.org/');
@@ -58,4 +68,14 @@ test('release includes real screenshot resources and no installation lifecycle s
     assert.ok(read('README.md').includes('./' + relative));
   }
   for (const name of ['README.md', 'SECURITY.md']) assert.ok(!read(name).includes('保留 `private: true`'));
+});
+
+test('official namespace and all quota and effort routes agree across Host and Client',()=>{
+  assert.ok(read('cordis.patch.yml').includes('id: quick-model-panel\n') || read('cordis.patch.yml').includes('id: quick-model-panel\r\n'));
+  assert.ok(read('src/host-view.cjs').includes("const NS = 'quick-model-panel';"));
+  for(const [file,name] of [['go-usage','go-usage'],['relay-usage','relay-usage'],['effort-catalog','efforts']]){
+    const route='/api/quick-model-panel/'+name;
+    assert.ok(read('src/'+file+'.cjs').includes(route));
+    assert.ok(read('client.js').includes(route));
+  }
 });

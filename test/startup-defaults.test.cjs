@@ -4,9 +4,9 @@ const assert = require('node:assert/strict');
 const { isFreshConversation, createDefaultApplier } = require('../src/startup-defaults.cjs');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture({ next = null, currentEffort, efforts = ['low', 'high', 'max'], teamEnabled = false } = {}) {
+function fixture({ next = null, currentEffort, efforts = ['low', 'high', 'max'], teamEnabled = false, provider = 'provider' } = {}) {
   const calls = [], session = { header: { isSeeded: false } };
-  let seq = 0, wire = { next }, selection = { provider: 'provider', model: 'model', reasoningEffort: currentEffort };
+  let seq = 0, wire = { next }, selection = { provider, model: 'model', reasoningEffort: currentEffort };
   let team = teamEnabled, savedTeam, boundary = { lastTurn: 0, openTurnStartSeq: null };
   let prefTeam = 'inherit', prefEffort = '', busy = false;
   const emit = (type, data) => { const event = { type, data, seq: ++seq }; applier.onEvent(session, event); };
@@ -31,7 +31,7 @@ function fixture({ next = null, currentEffort, efforts = ['low', 'high', 'max'],
   };
   const applier = createDefaultApplier(ctx, { newSessionTeam: { get: () => prefTeam }, defaultEffort: { get: () => prefEffort } });
   const saved = async () => { applier.onSaved([['newSessionTeam'], ['defaultEffort']]); await tick(); await tick(); };
-  return { ctx, agent, calls, saved, start: () => applier.onCreated({ agent, source: 'startup' }),
+  return { ctx, agent, calls, saved, ownsModel:applier.ownsModel, start: () => applier.onCreated({ agent, source: 'startup' }),
     preferences: (t, e) => { prefTeam = t; prefEffort = e; },
     startTurn: () => { boundary = { lastTurn: 1, openTurnStartSeq: null }; },
     explicitTeam: value => { team = savedTeam = value; emit('team/mode', { enabled: value }); },
@@ -39,6 +39,83 @@ function fixture({ next = null, currentEffort, efforts = ['low', 'high', 'max'],
     team: () => team,
   };
 }
+
+test('新会话自动选择按事件判定，用户手选同档也交回控制权',async()=>{
+  const d=fixture(); d.agent.session.id='draft'; d.preferences('inherit','high');
+  await d.start();assert.equal(d.ownsModel('draft'),true);assert.equal(d.ownsModel('other'),false);
+  d.explicitModel(d.agent.model.current());assert.equal(d.ownsModel('draft'),false);
+  d.preferences('inherit','low');await d.saved();assert.equal(d.agent.model.current().reasoningEffort,'high');
+});
+
+function modernFixture() {
+  const d = fixture();
+  const { session } = d.agent, projections = d.ctx.sessionProjections;
+  const { snapshot, stateOf } = projections;
+  const modelMeta = { registered: true, error: false }, teamMeta = { registered: true, error: false };
+  projections.getProjections = (subject, keys) => {
+    assert.equal(subject, session);
+    assert.deepEqual(keys, ['modelSelection']);
+    return { ...snapshot(), meta: { modelSelection: modelMeta } };
+  };
+  const view = { getState: key => {
+    assert.equal(key, 'agentTeam');
+    return { value: stateOf(), meta: teamMeta };
+  } };
+  session.readonlyView = () => view;
+  projections.snapshot = projections.stateOf = () => assert.fail('deprecated projection API');
+  return { ...d, modelMeta, teamMeta, view };
+}
+
+test('0.3 startup and reusable draft use live projections and keep manual choices', async () => {
+  const d = modernFixture();
+  d.preferences('on', 'max'); await d.start();
+  assert.equal(d.team(), true); assert.equal(d.agent.model.current().reasoningEffort, 'max');
+  d.preferences('off', 'low'); await d.saved();
+  assert.equal(d.team(), false); assert.equal(d.agent.model.current().reasoningEffort, 'low');
+  d.explicitTeam(true); d.explicitTeam(false);
+  d.explicitModel({ provider: 'provider', model: 'model', reasoningEffort: 'high' });
+  const before = d.calls.length;
+  d.preferences('on', 'max'); await d.saved();
+  assert.equal(d.calls.length, before);
+});
+
+test('0.3 distinguishes unset team mode from an explicit off on a blank draft', async () => {
+  for (const explicit of [false, true]) {
+    const d = modernFixture();
+    if (explicit) d.explicitTeam(false);
+    d.preferences('on', 'max'); await d.saved();
+    assert.equal(d.team(), !explicit); assert.equal(d.agent.model.current().reasoningEffort, 'max');
+  }
+});
+
+test('0.3 missing, released or stopped team state skips only team defaults', async () => {
+  for (const status of ['missing', 'released', 'stopped']) {
+    const d = modernFixture();
+    if (status === 'missing') d.view.getState = () => undefined;
+    if (status === 'released') d.teamMeta.registered = false;
+    if (status === 'stopped') d.teamMeta.error = true;
+    d.ctx.agentTeams.isEnabled = () => assert.fail('invalid team state');
+    d.preferences('on', 'max'); await d.saved();
+    assert.equal(d.team(), false); assert.equal(d.agent.model.current().reasoningEffort, 'max');
+  }
+});
+
+test('0.3 stopped model projection blocks stale defaults before and after catalog lookup', async () => {
+  for (const initiallyStopped of [true, false]) {
+    const d = modernFixture(), resolve = d.ctx.llm.resolveModelInfo;
+    d.modelMeta.error = initiallyStopped;
+    let lookups = 0;
+    d.ctx.llm.resolveModelInfo = async () => { lookups++; d.modelMeta.error = true; return resolve(); };
+    d.preferences('inherit', 'max'); await d.start();
+    assert.equal(lookups, initiallyStopped ? 0 : 1); assert.deepEqual(d.calls, []);
+  }
+});
+
+test('0.2 readonly view without getState still uses the legacy team reader', async () => {
+  const d = fixture(); d.agent.session.readonlyView = () => ({});
+  d.preferences('on', 'max'); await d.saved();
+  assert.equal(d.team(), true); assert.equal(d.agent.model.current().reasoningEffort, 'max');
+});
 
 test('only a fresh root startup gets defaults', () => {
   const { agent } = fixture();
@@ -57,9 +134,23 @@ test('new root applies team and supported effort before first request', async ()
   assert.deepEqual(d.calls, [['team', true], ['flush'], ['select', { provider: 'provider', model: 'model', reasoningEffort: 'high' }], ['flush']]);
 });
 
-test('unavailable effort uses advertised model default, not old effort', async () => {
-  const d = fixture({ currentEffort: 'old' }); d.preferences('inherit', 'unsupported'); await d.start();
-  assert.equal(d.agent.model.current().reasoningEffort, 'low');
+test('新会话和草稿按实际目录精确匹配且保留手选',async()=>{
+  for(const provider of ['opencode-go','relay']) {
+    const d=fixture({provider});d.preferences('inherit','high');await d.start();
+    assert.equal(d.agent.model.current().reasoningEffort,'high');
+    d.preferences('inherit','max');await d.saved();assert.equal(d.agent.model.current().reasoningEffort,'max');
+    d.preferences('inherit','xhigh');await d.saved();assert.equal(d.agent.model.current().reasoningEffort,'max');
+  }
+  const account=fixture({provider:'deepseek-account'});account.preferences('inherit','max');await account.start();
+  assert.equal(account.agent.model.current().reasoningEffort,'max');
+  account.explicitModel({provider:'deepseek-account',model:'model',reasoningEffort:'low'});
+  account.preferences('inherit','high');await account.saved();assert.equal(account.agent.model.current().reasoningEffort,'low');
+});
+
+test('通用偏好不受渠道协议推测限制，缺档时不覆盖宿主值',async()=>{
+  const d=fixture({provider:'opencode-go',currentEffort:'high'});
+  d.preferences('inherit','unsupported');await d.start();assert.deepEqual(d.calls,[]);
+  d.preferences('inherit','low');await d.saved();assert.equal(d.agent.model.current().reasoningEffort,'low');
 });
 
 test('explicit model and equal inherited effort do not append', async () => {

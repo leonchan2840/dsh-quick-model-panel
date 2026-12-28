@@ -1,20 +1,30 @@
 {
   "zh": {
+    "host.effortFailed": "思考深度未保存，请检查本地存储后重试。",
+    "host.lang": "zh", "host.language": "面板语言", "host.languageError": "无法保存语言偏好，当前页面仍可切换。",
     "host.team": "智能体团队协作", "host.on": "开启", "host.off": "关闭", "host.cancel": "保持开启",
     "host.confirmTitle": "关闭团队协作", "host.confirmBody": "当前会话已经使用过模型。关闭团队协作后，已有的任务和子智能体会保留。确定关闭吗？",
     "host.storage": "星标没有保存：当前浏览器的本地存储不可用。", "host.stale": "星标列表已变化，请重新选择。",
     "host.failed": "设置未保存，请重试。", "host.default": "默认",
-    "host.settings": "设置", "host.inherit": "跟随系统", "host.settingsTeam": "新会话默认团队协作", "host.settingsEffort": "默认思考深度",
-    "host.settingsHelp": "已开始的会话不回改；模型不支持所选深度时用模型默认。切回跟随系统不会清除之前空白草稿中已写入的默认值。",
+    "host.followDSH": "跟随 DSH", "host.followCommon": "跟随通用设置", "host.individual": "单独设置",
+    "host.defaultNamed": "默认（{level}）", "host.enumCatalog": "DSH 通用刻度，可选档位来自当前渠道", "host.dshCatalog": "档位来自当前渠道",
+    "host.settings": "设置", "host.inherit": "跟随系统", "host.settingsTeam": "默认智能体协作", "host.settingsEffort": "通用思考偏好",
+    "host.helpLabel": "通用思考偏好说明",
+    "host.settingsHelp": "用于新会话和面板切换，切换时单模型设置优先。仅应用 DSH 提供的同名档位。不回改已开始的会话或手选。",
     "host.settingsUnavailable": "当前 DSH 配置不接受设置写入。"
   },
   "en": {
+    "host.effortFailed": "Reasoning effort was not saved. Check browser storage and try again.",
+    "host.lang": "en", "host.language": "Panel language", "host.languageError": "Language changed for this page only. Browser storage is unavailable.",
     "host.team": "Agent team collaboration", "host.on": "On", "host.off": "Off", "host.cancel": "Keep enabled",
     "host.confirmTitle": "Turn off team collaboration", "host.confirmBody": "This session has already used a model. Existing tasks and subagents will be kept. Turn off team collaboration?",
     "host.storage": "Stars were not saved: local browser storage is unavailable.", "host.stale": "Stars have changed. Choose again.",
     "host.failed": "Settings were not saved. Please retry.", "host.default": "Default",
-    "host.settings": "Settings", "host.inherit": "Follow system", "host.settingsTeam": "New session agent teams", "host.settingsEffort": "Default reasoning effort",
-    "host.settingsHelp": "Started sessions stay unchanged. Unsupported efforts fall back to the model default. Follow system cannot erase defaults already saved to a blank draft.",
+    "host.followDSH": "Follow DSH", "host.followCommon": "Follow general preference", "host.individual": "Model override",
+    "host.defaultNamed": "Default ({level})", "host.enumCatalog": "DSH scale, available levels from this provider", "host.dshCatalog": "Provider levels",
+    "host.settings": "Settings", "host.inherit": "Follow system", "host.settingsTeam": "Default agent collaboration", "host.settingsEffort": "General reasoning preference",
+    "host.helpLabel": "About general reasoning preferences",
+    "host.settingsHelp": "For new sessions and switches. Per-model settings take priority when switching. Only matching DSH levels apply. Started sessions and manual choices stay unchanged.",
     "host.settingsUnavailable": "This DSH profile does not accept settings writes."
   }
 }
