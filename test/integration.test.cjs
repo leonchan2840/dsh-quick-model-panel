@@ -125,7 +125,7 @@ test('default effort labels stay short without changing effort selection',()=>{
  assert.equal(labels.zh['host.default'],'默认');assert.equal(labels.en['host.default'],'Default');
 });
 test('manifest and both language resources ship with all runtime parts',()=>{
- const pkg=JSON.parse(read('package.json'));assert.equal(pkg.engines.dsh,'^0.2.2-rc.3 || ^0.3.0-rc.2');assert.equal(pkg.dsh.client.platform,'web');assert.equal(pkg.dsh.bundle.patch,'./cordis.patch.yml');
+ const pkg=JSON.parse(read('package.json'));assert.equal(pkg.engines.dsh,'*');assert.equal(pkg.dsh.client.platform,'web');assert.equal(pkg.dsh.bundle.patch,'./cordis.patch.yml');
  assert.equal(pkg.license,'MIT'); assert.equal(pkg.private,undefined);
   assert.equal(pkg.name,'@leonchan2840/dsh-quick-model-panel');
   assert.equal(pkg.publishConfig.access,'public');

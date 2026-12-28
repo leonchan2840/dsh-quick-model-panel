@@ -36,7 +36,7 @@
 
 ## 安装
 
-**GitHub 版 1.4.0** 支持 DSH `^0.2.2-rc.3 || ^0.3.0-rc.2`，包括 `0.3.0-rc.5`，并非所有未来预发布版本。请先在 DSH 配置模型渠道。
+**GitHub 版 1.4.0** 使用 `engines.dsh: "*"`，不因版本号限制安装和加载，包括预发布版。已在 DSH `0.3.0-rc.5` 验收对应功能，保留旧接口兼容路径。其他版本的实际功能取决于宿主是否提供所需服务和模型插槽。请先在 DSH 配置模型渠道。
 
 1. 下载 [v1.4.0 ZIP](https://github.com/leonchan2840/dsh-quick-model-panel/archive/refs/tags/v1.4.0.zip)，或从 [GitHub Release](https://github.com/leonchan2840/dsh-quick-model-panel/releases/tag/v1.4.0) 下载并解压 `.tgz`。
 2. 解压到固定位置，在含 `package.json` 的目录运行 `npm install --ignore-scripts --no-package-lock` 安装 Host 依赖。已包含客户端构建产物，无需编译。若装有旧版，请先停用旧版。
