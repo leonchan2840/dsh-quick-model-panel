@@ -1,5 +1,8 @@
 import z from '@deepseek-ai/schemastery';
 import defaults from './src/startup-defaults.cjs';
+import usage from './src/go-usage.cjs';
+import relay from './src/relay-usage.cjs';
+import depth from './src/effort-catalog.cjs';
 
 export const inject = ['llm', 'agentTeams', 'agents', 'sessions', 'sessionProjections'];
 export const Config = z.object({
@@ -8,7 +11,10 @@ export const Config = z.object({
 });
 
 export function apply(ctx, config) {
+  usage.registerGoUsage(ctx);
+  relay.registerRelayUsage(ctx);
   const applier = defaults.createDefaultApplier(ctx, config);
+  depth.register(ctx, applier.ownsModel);
   // 原生创建时在首条输入前应用；设置保存后补齐会被“新建会话”复用的空白草稿。
   ctx.on('session/event', applier.onEvent);
   ctx.on('agent/created', applier.onCreated);

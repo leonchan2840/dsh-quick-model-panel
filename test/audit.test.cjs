@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { FAVORITES_KEY, normalizeModels, resolveEffort, selectionFor, createFavorites } = require('../src/logic.cjs');
 const { effortState, sharedFavorites } = require('../src/host-view.cjs');
-const { providerLabel, shouldCloseSearch } = require('../src/view.cjs');
+const { providerLabel, unstarredCurrent } = require('../src/view.cjs');
 
 // 直接运行实际生产规则；不模拟 React、DOM 或宿主服务。
 test('shared effort resolver keeps display and selected parameter consistent across metadata cases', () => {
@@ -35,16 +35,20 @@ test('channel subtitles and replacement labels retain exact route identities', (
   assert.equal(providerLabel({ provider: 'a', providerName: 'a' }), 'a');
   assert.equal(providerLabel({ provider: 'offline' }), 'offline');
 });
-test('old model response cannot close a newly opened search, while its own search can close', () => {
-  let epoch = 0;
-  const request = ++epoch; // 首次展开并发起选择。
-  assert.equal(shouldCloseSearch(request, epoch, true, true), true);
-  ++epoch; // 关闭。
-  assert.equal(shouldCloseSearch(request, epoch, true, false), false);
-  ++epoch; // 同组件重新展开；旧请求此时才返回。
-  assert.equal(shouldCloseSearch(request, epoch, true, true), false);
-  assert.equal(shouldCloseSearch(epoch, epoch, false, true), false);
-  assert.equal(shouldCloseSearch(epoch, epoch, true, true), true);
+test('selecting a model never closes, clears or resets a current or reopened picker', () => {
+  const source = require('node:fs').readFileSync(require.resolve('../src/view.cjs'), 'utf8');
+  const select = source.slice(source.indexOf('function select(model)'), source.indexOf('function saveDepth'));
+  assert.match(select, /onSelect\(model\)/);
+  assert.doesNotMatch(select, /closeSearch|closePanel|setSearchOpen|setQuery|setChannel/);
+});
+test('current row is independent of seven favorites and matches both provider and model', () => {
+  const current = { provider: 'a', model: 'same' }, model = { provider: 'a', id: 'same', name: 'Example' };
+  const favorites = Array.from({length:7}, (_,i) => ({provider:'b'+i,id:'same'}));
+  assert.equal(unstarredCurrent(null, [], []), null);
+  assert.equal(unstarredCurrent(current, [model], favorites), model);
+  assert.equal(favorites.length, 7);
+  assert.equal(unstarredCurrent(current, [model], [model]), null);
+  assert.equal(unstarredCurrent(current, [], []).missing, true);
 });
 test('untrusted-looking model identifiers remain plain pair data, never prototype keys', () => {
   const models = normalizeModels([{ id: '__proto__', models: [{ id: '<img src=x onerror=alert(1)>', name: '<b>name</b>' }] }]);

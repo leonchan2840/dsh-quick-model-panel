@@ -8,6 +8,7 @@ window.__ModuleLoader__.load({
 'use strict';
 
 const FAVORITES_KEY = 'dsh-quick-model-panel.favorites.v1';
+const MODEL_EFFORTS_KEY = 'dsh-quick-model-panel.model-efforts.v1';
 const MAX_FAVORITES = 7;
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const pairOf = value => value && text(value.provider) && text(value.id)
@@ -37,6 +38,7 @@ function normalizeModels(groups) {
 
 /** Host supplies localized names; native efforts are {id,name} objects, not string enums. */
 function levelsFor(model) {
+  if (model?.depth) return model.depth.levels;
   const efforts = model?.raw?.reasoning?.efforts;
   const result = [];
   const seen = new Set();
@@ -48,11 +50,28 @@ function levelsFor(model) {
   return result;
 }
 
+// 显示集合必须完整覆盖渠道。只按原始 ID 比较，不推断别名，也不添加关闭能力。
+function displayLevels(native, order) {
+  if (!native.length || !order?.length) return native;
+  const available = new Set(native.map(level => level.id));
+  if (native.some(level => !order.includes(level.id))) return native;
+  return order.filter(id => id !== 'off' || available.has(id)).map(id =>
+    ({ id, label:id, ...(!available.has(id) ? {disabled:true} : {}) }));
+}
+
+function checkedModel(model, order) {
+  const native = levelsFor({raw:model.raw});
+  const levels = displayLevels(native, order);
+  const id = model.raw?.reasoning?.defaultEffort;
+  const fallback = native.some(level => level.id === id) ? id : undefined;
+  return { ...model, depth:{ levels, fallback, order, source:levels === native ? 'host.dshCatalog' : 'host.enumCatalog', notice:'qmp.noEffort' } };
+}
+
 // 展示档位时区分已保存的档位和当前模型声明的默认档位。
 function resolveEffort(model, currentEffort) {
   const levels = levelsFor(model);
-  const supports = id => levels.some(level => level.id === id);
-  const advertised = model?.raw?.reasoning?.defaultEffort;
+  const supports = id => levels.some(level => !level.disabled && level.id === id);
+  const advertised = model?.depth ? model.depth.fallback : model?.raw?.reasoning?.defaultEffort;
   const fallback = supports(advertised) ? advertised : undefined;
   return { levels, fallback, effective: supports(currentEffort) ? currentEffort : fallback };
 }
@@ -65,13 +84,129 @@ function selectionFor(model, preferredEffort) {
   return { provider: pair.provider, model: pair.id, ...(effective === undefined ? {} : { reasoningEffort: effective }) };
 }
 
-function effortOptions(models) {
+// 通用偏好使用各渠道真正可选的并集，不让单个模型的灰点变成可选项。
+function effortOptions(models, savedEffort) {
   const options = new Map();
   for (const model of models) for (const level of levelsFor(model)) {
+    if (level.disabled) continue;
     // ID 是 DSH 的真实档位标识；跨渠道同一个 ID 只出现一次。
     if (!options.has(level.id)) options.set(level.id, level);
   }
-  return [...options.values()];
+  const levels = displayLevels([...options.values()], models[0]?.depth?.order);
+  if (savedEffort && !levels.some(x => x.id === savedEffort)) levels.push({id:savedEffort,label:savedEffort,disabled:true});
+  return levels;
+}
+
+// 单模型偏好优先；null 是明确的“模型默认”，旧档位不再受支持时继续回退到跨模型偏好/目标默认。
+function preferredEffort(model, local, global) {
+  const { levels, fallback } = resolveEffort(model);
+  const supports = id => levels.some(level => !level.disabled && level.id === id);
+  if (local !== undefined) {
+    if (local === null) return { levelId: fallback ?? null, source: 'model' };
+    if (typeof local === 'string' && supports(local)) return { levelId: local, source: 'model' };
+  }
+  if (typeof global === 'string' && supports(global)) return { levelId: global, source: 'global' };
+  return { levelId: fallback ?? null, source: 'default' };
+}
+
+function selectionForModelEffort(model, local, global) {
+  const choice = preferredEffort(model, local, global);
+  // 未指定就让 DSH 解析；不能把渠道默认值写成一次手动选择。
+  if (model?.depth && (choice.source === 'default' || local === null))
+    return { provider:model.provider, model:model.id };
+  return selectionFor(model, choice.levelId);
+}
+
+/**
+ * 宽面板始终展示下次切换到此模型时使用的偏好；当前会话的实际档位只在主面板和摘要中显示。
+ * overridden 只表示该模型有本地偏好记录（显式 null 也算），供界面提供重置入口。
+ */
+function modelEffortState(model, { local, global, defaultLabel = 'Default' } = {}) {
+  const { levels: real, fallback } = resolveEffort(model);
+  const overridden = local !== undefined;
+  if (!real.length) return { levels: [], index: -1, overridden };
+  const levels = fallback === undefined ? [{ id: null, label: defaultLabel }, ...real] : real.slice();
+  const levelId = preferredEffort(model, local, global).levelId;
+  return { levels, index: levels.findIndex(level => level.id === levelId), overridden };
+}
+
+/**
+ * 按 provider+模型 ID 保存单模型档位；值只能是真实档位字符串或 null（明确使用模型默认）。
+ * 读取失败不覆盖缓存，写入失败不发布半成品；损坏的旧内容等下一次显式写入时再修复。
+ */
+function createModelEfforts(storage, key = MODEL_EFFORTS_KEY) {
+  if (!text(key)) throw new TypeError('A non-empty storage key is required');
+  let last = [];
+  const copy = entries => entries.map(entry => ({ provider: entry.provider, id: entry.id, levelId: entry.levelId }));
+  const result = (ok, status, entries, persisted = false) => ({ ok, status, efforts: copy(entries), persisted });
+  function load() {
+    let raw;
+    try { raw = storage.getItem(key); }
+    catch { return { ok: false, status: 'storage-error', efforts: copy(last) }; }
+    if (raw === null) {
+      last = [];
+      return { ok: true, efforts: [] };
+    }
+    let entries = [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.version === 1 && Array.isArray(parsed.efforts)) {
+        for (const candidate of parsed.efforts) {
+          const pair = pairOf(candidate);
+          if (!pair || !(candidate.levelId === null || text(candidate.levelId))) continue;
+          const index = entries.findIndex(entry => equal(entry, pair));
+          if (index === -1) entries.push({ ...pair, levelId: candidate.levelId });
+          else entries[index] = { ...pair, levelId: candidate.levelId };
+        }
+      }
+    } catch { entries = []; }
+    last = copy(entries);
+    return { ok: true, efforts: entries };
+  }
+  function save(entries, status) {
+    try { storage.setItem(key, JSON.stringify({ version: 1, efforts: entries })); }
+    catch { return result(false, 'storage-error', last); }
+    last = copy(entries);
+    return result(true, status, entries, true);
+  }
+  function valueOf(entries, pair) {
+    return entries.find(entry => equal(entry, pair))?.levelId;
+  }
+  return {
+    read() {
+      const state = load();
+      return copy(state.efforts);
+    },
+    get(model) {
+      const pair = pairOf(model);
+      if (!pair) return undefined;
+      return valueOf(load().efforts, pair);
+    },
+    set(model, levelId) {
+      const pair = pairOf(model);
+      if (!pair) return result(false, 'invalid-model', last);
+      if (!(levelId === null || text(levelId))) return result(false, 'invalid-level', last);
+      const state = load();
+      if (!state.ok) return result(false, 'storage-error', state.efforts);
+      const index = state.efforts.findIndex(entry => equal(entry, pair));
+      if (index !== -1 && state.efforts[index].levelId === levelId) {
+        return result(true, 'unchanged', state.efforts);
+      }
+      const entries = copy(state.efforts);
+      if (index === -1) entries.push({ ...pair, levelId });
+      else entries[index] = { ...pair, levelId };
+      return save(entries, index === -1 ? 'added' : 'updated');
+    },
+    reset(model) {
+      const pair = pairOf(model);
+      if (!pair) return result(false, 'invalid-model', last);
+      const state = load();
+      if (!state.ok) return result(false, 'storage-error', state.efforts);
+      const index = state.efforts.findIndex(entry => equal(entry, pair));
+      if (index === -1) return result(true, 'absent', state.efforts);
+      return save(state.efforts.filter((_, i) => i !== index), 'removed');
+    },
+  };
 }
 
 /**
@@ -171,10 +306,880 @@ function createFavorites(storage, key = FAVORITES_KEY) {
   };
 }
 
-module.exports = { FAVORITES_KEY, MAX_FAVORITES, normalizeModels, levelsFor, resolveEffort, selectionFor, effortOptions, createFavorites };
+module.exports = { FAVORITES_KEY, MODEL_EFFORTS_KEY, MAX_FAVORITES, normalizeModels, checkedModel, levelsFor, resolveEffort, selectionFor, effortOptions, createFavorites,
+  preferredEffort, selectionForModelEffort, modelEffortState, createModelEfforts };
 
 return module.exports;})();
-    const { createView } = (function(){const module={exports:{}};
+    const { createFive } = (function(){const module={exports:{}};
+'use strict';
+
+// 保留原生顺序和下标；跟随、关闭只进下拉，禁用强度仍占刻度。
+function fiveSlots(levels) {
+  const slots = [], extras = [];
+  levels.forEach(({ id }, i) => {
+    if (id === null || id === '' || /^(off|none|disabled)$/i.test(id)) extras.push(i);
+    else slots.push(i);
+  });
+  return { slots, extras };
+}
+
+function writable(levels, i, disabled) {
+  return !disabled && !!levels[i] && !levels[i].disabled;
+}
+
+function activeSlot(slots, levels, index, stopped) {
+  return stopped || !writable(levels,index) ? -1 : slots.indexOf(index);
+}
+
+function nextSlot(slots, current, key, levels) {
+  const forward = ['ArrowRight','ArrowUp','PageUp','Home'].includes(key);
+  const start = key === 'Home' ? -1 : key === 'End' || (current < 0 && !forward) ? slots.length : current;
+  const step = forward ? 1 : -1;
+  for (let pos=start+step; pos>=0 && pos<slots.length; pos+=step)
+    if (writable(levels,slots[pos])) return pos;
+  return -1;
+}
+
+function pointerSlot(x, left, width, count) {
+  if (!count || width <= 0) return -1;
+  const pos = Math.round(((x-left)*100/width-10)*(count-1)/80);
+  return Math.max(0, Math.min(count-1, pos));
+}
+
+// 指针与刻度共用 10%–90% 区间；单档居中，五档保留原来的 20% 列宽。
+function trackGeometry(count) {
+  const step = count <= 1 ? 0 : 80/(count-1);
+  const width = step ? Math.min(step,20) : 100;
+  return { width, segment:step ? step/width*100 : 80, offset:pos=>step ? pos*step-40 : 0 };
+}
+
+function createFive(React) {
+  const { createElement:h, useRef, useState, useEffect } = React;
+  function Five({ id, name, levels, index, disabled, compact, inherited, stopped, preview, commit, cancel, t, retainedLabel }) {
+    const { slots } = fiveSlots(levels);
+    const active = activeSlot(slots,levels,index,stopped);
+    const drag = useRef(null), timer = useRef(null);
+    const [error, setError] = useState('');
+    const errorId = React.useId();
+    const signature = JSON.stringify(levels.map(x=>[x.id,x.disabled]));
+    useEffect(() => () => clearTimeout(timer.current), []);
+    useEffect(() => { drag.current = null; setError(''); }, [signature, disabled, name, t]);
+    if (!slots.length) return null;
+    function reject(pos) {
+      cancel(); clearTimeout(timer.current);
+      setError(levels[slots[pos]].label + ' · ' + t('qmp.unsupportedDepth'));
+      timer.current = setTimeout(() => setError(''), 2400);
+    }
+    function select(pos) {
+      if (disabled) return;
+      const i = slots[pos];
+      if (i === undefined) { cancel(); return; }
+      if (!writable(levels,i)) { reject(pos); return; }
+      setError(''); preview(i); commit();
+    }
+    function position(e) {
+      const box = e.currentTarget.getBoundingClientRect();
+      return pointerSlot(e.clientX,box.left,box.width,slots.length);
+    }
+    function move(e) {
+      if (disabled || drag.current !== e.pointerId) return;
+      const i = slots[position(e)];
+      if (writable(levels,i)) preview(i);
+    }
+    function end(e) {
+      if (drag.current !== e.pointerId) return;
+      drag.current = null;
+      if (disabled || e.type !== 'pointerup') { cancel(); return; }
+      select(position(e));
+    }
+    function keyboard(e) {
+      if (disabled || !/^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key)) return;
+      e.preventDefault();
+      const pos = nextSlot(slots,active,e.key,levels);
+      if (pos >= 0) select(pos);
+      else {
+        const forward = ['ArrowRight','ArrowUp','PageUp','Home'].includes(e.key);
+        const blocked = active < 0 || e.key === 'Home' || e.key === 'End'
+          ? (forward ? 0 : slots.length-1) : active + (forward ? 1 : -1);
+        if (levels[slots[blocked]]?.disabled) reject(blocked);
+      }
+    }
+    const { width, segment, offset } = trackGeometry(slots.length);
+    return h('div', { className: 'dsh-qmp-five' + (compact ? ' is-compact' : '') },
+      h('div', { className:'dsh-qmp-scale'+(stopped?' is-stopped':''), role:'group', 'aria-label':name,
+        style:{'--qmp-segment':segment+'%'},
+        onPointerDown:e=>{
+          if (disabled || e.button !== 0 || drag.current !== null) return;
+          e.currentTarget.setPointerCapture(e.pointerId); drag.current=e.pointerId; setError(''); move(e);
+        }, onPointerMove:move, onPointerUp:end, onPointerCancel:end, onLostPointerCapture:end },
+        h('input', { id, type:'range', min:0, max:slots.length-1, step:1, value:Math.max(0,active), disabled,
+          'aria-describedby':error ? errorId : undefined,
+          'aria-label':name, 'aria-valuetext':stopped ? t('host.off') : levels[index]?.label || retainedLabel || '—',
+          onKeyDown:keyboard, onChange:e=>select(Number(e.target.value)) }),
+        slots.map((i,pos)=>{
+          const { label, disabled:missing } = levels[i];
+          return h('span',{key:pos,'aria-disabled':!!(missing||disabled),'aria-label':label,
+            style:{left:offset(pos)+'%',width:width+'%'},
+            className:'dsh-qmp-stop'+(missing?' is-missing':'')+(pos===active?' is-active'+(inherited?' is-inherited':''):''),
+            title:label}, h('i',null),compact?null:h('span',null,label));
+        })),
+      h('span',{id:errorId,role:'status','aria-atomic':true,className:error?'dsh-qmp-depth-error':'dsh-qmp-sr-only'},error));
+  }
+  Five.Value = function Value({ levels, index, menuIndex=index, label=levels[index]?.label, title=label, name, disabled, change }) {
+    if (levels.length < 2)
+      return h('span', { className:'dsh-qmp-effort-value', title }, label);
+    return h('span', { className:'dsh-qmp-effort-value dsh-qmp-choice', title },
+      h('span', null, label),
+      h('select', { 'aria-label':name, value:menuIndex, disabled, onChange:e=>{
+        const i = Number(e.target.value);
+        if (writable(levels,i,disabled)) change(i);
+      } },
+        menuIndex < 0 && h('option', { value:menuIndex, disabled:true }, label),
+        levels.map(({ label, disabled },i)=>h('option',{key:i,value:i,disabled},label))));
+  };
+  return Five;
+}
+module.exports = { fiveSlots, writable, activeSlot, nextSlot, pointerSlot, trackGeometry, createFive };
+
+return module.exports;})();
+    const Five = createFive(React);
+    const expanded = (function(){const module={exports:{}};
+'use strict';
+
+// 只认目录声明的关闭档，不能把“由提供方决定”当成关闭。
+function effortControls({ levels, index }) {
+  const off = levels.find(level => /^(off|none|disabled)$/i.test(level.id));
+  const choices = off ? levels.filter(level => level !== off) : levels;
+  const current = levels[index];
+  return { off, choices, current, stopped: !!off && current === off,
+    index: choices.indexOf(current), firstOn: choices.find(level => level.id !== null && !level.disabled) };
+}
+
+function preferenceControls(state, followLabel) {
+  const controls = effortControls(state);
+  const { current, choices, stopped } = controls;
+  const points = choices.filter(item => item.id !== null);
+  const menu = [{id:null,label:followLabel}, ...points];
+  const index = stopped || !current ? -1 : menu.findIndex(item => item.id === current.id);
+  return { ...controls, menu, index, menuIndex:state.inherited ? 0 : index };
+}
+
+function channelModels(models, channel, favorites, term) {
+  return models.filter(model => (channel === null
+    ? favorites.some(pair => pair.provider === model.provider && pair.id === model.id)
+    : !channel || model.provider === channel) &&
+    [model.name, model.id, model.provider, model.providerName].join(' ').toLocaleLowerCase().includes(term));
+}
+
+const QUOTA_TTL_MS = 5 * 60 * 1000;
+const QUOTA_ERROR_STATUS = { 'account metadata': 'accountMetadata', 'account transport': 'accountTransport',
+  'account denied': 'accountDenied', 'account balance failed': 'accountFailed',
+  'account balance protocol': 'accountProtocol' };
+
+function isBalance(label) {
+  return ['qmp.balance', 'qmp.bonus', 'qmp.relayBalance', 'qmp.relayBalanceUnits'].includes(label);
+}
+
+// 失败只保留具体原因，不携带可能过期的余额数字。
+function quotaFailure(error) {
+  return { status: QUOTA_ERROR_STATUS[error?.message] || 'accountService' };
+}
+
+// 成功结果最多展示五分钟；Go 任一查询时仍处于未来的重置时间会提前终止展示。
+function quotaDeadline(data) {
+  if (!Number.isFinite(data?.updatedAt) || !Array.isArray(data.meters) || !data.meters.length) return null;
+  let deadline = data.updatedAt + QUOTA_TTL_MS;
+  for (const meter of data.meters) {
+    const reset = meter?.reset;
+    if (Number.isFinite(reset) && reset > data.updatedAt && reset < deadline) deadline = reset;
+  }
+  return deadline;
+}
+
+function quotaExpired(data, now) {
+  if (!Array.isArray(data?.meters) || !data.meters.length) return false;
+  const deadline = quotaDeadline(data);
+  return deadline === null || now >= deadline;
+}
+
+// 没有明确更新时间的余额按已过期处理，过期视图不暴露任何数字。
+function quotaDisplay(data, now) {
+  if (!data) return { kind: 'idle' };
+  if (!data.meters?.length) return { kind: 'message', text: 'qmp.' + data.status };
+  if (quotaExpired(data, now)) return { kind: 'expired', text: 'qmp.expired' };
+  return { kind: 'meters', meters: data.meters };
+}
+
+async function fetchQuota(provider, readQuota, request = fetch) {
+  const account = provider === 'deepseek-account', go = provider === 'opencode-go';
+  try {
+    if (account) {
+      const meters = await readQuota(provider);
+      return { status: meters.length ? 'ready' : 'unavailable', meters, updatedAt: Date.now() };
+    }
+    const response = await request(go ? '/api/quick-model-panel/go-usage' : '/api/quick-model-panel/relay-usage',
+      { method: 'POST', redirect: 'error', body: go ? undefined : provider });
+    if (!response.ok) throw new Error('usage unavailable');
+    return { ...await response.json(), updatedAt: Date.now() };
+  } catch (error) {
+    return account ? quotaFailure(error) : { status: go ? 'failed' : 'noQuota' };
+  }
+}
+
+// 生命周期与宽面板一致。只为新到的渠道补查，搜索和星标过滤不影响请求。
+function createQuotaBatch(readQuota, publish, request) {
+  const seen = new Set();
+  async function refresh(provider) {
+    seen.add(provider);
+    publish(provider, { status: 'checking' });
+    publish(provider, await fetchQuota(provider, readQuota, request));
+  }
+  return { sync(channels) {
+    for (const { id } of channels) if (!seen.has(id)) void refresh(id);
+  } };
+}
+
+function createExpanded(React, Sidebar, Five) {
+  const QuotaContext = React.createContext(null);
+  const { createElement: h, useState, useRef, useLayoutEffect, useEffect } = React;
+  function icon(path) {
+    return h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+      strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: path }));
+  }
+  const ModelEffort = React.memo(function ModelEffort({ model, store, getState, save, t }) {
+    // 快照仅为这一行的原生档位 ID；其他模型偏好变化时 React 不重绘此行。
+    const local = React.useSyncExternalStore(store.subscribe, () => store.get(model));
+    const state = getState(model, local);
+    const { menu, current, off, stopped, index, firstOn, menuIndex } = preferenceControls(state,state.defaultLabel);
+    const [draft, setDraft] = useState(null);
+    const editing = useRef(null), remembered = useRef(null);
+    const signature = JSON.stringify(menu.map(item => [item.id,item.disabled]));
+    function cancel() { editing.current = null; setDraft(null); }
+    useLayoutEffect(() => {
+      cancel();
+      if (current && current.id !== null && !stopped) remembered.current = current.id;
+    }, [signature, current?.id]);
+    const resume = menu.find(item => !item.disabled && item.id !== null && item.id === remembered.current) || firstOn;
+    const value = draft ?? index;
+    const label = draft === null ? (current ? state.currentLabel ?? current.label : state.notice) : menu[value]?.label;
+    const name = model.provider + ' · ' + model.name;
+    const change = id => save(model, id);
+    function commit() {
+      const next = menu[editing.current];
+      cancel();
+      if (next && !next.disabled && (state.inherited || next.id !== current?.id)) change(next.id);
+    }
+    return h(React.Fragment, null,
+      off && firstOn ? h('button', { type: 'button', className: 'dsh-qmp-team-toggle dsh-qmp-thinking', role: 'switch',
+        'aria-label': t('qmp.thinking') + ': ' + name, 'aria-checked': !stopped, title:state.source,
+        onClick: () => change(stopped ? resume.id : off.id) },
+        h('span', { className: 'dsh-qmp-switch-track' }, h('span', { className: 'dsh-qmp-switch-thumb' }))) :
+        h('span', { className: 'dsh-qmp-no-toggle', title: t('qmp.noToggle') }, '—'),
+      h('div', { className: 'dsh-qmp-model-effort' },
+        h(Five.Value, { levels:menu, index:value, menuIndex, label, name:t('qmp.effort') + ': ' + name,
+          title:current ? label + '\n' + state.source : state.notice,
+          disabled:!firstOn, change:i=>change(menu[i].id ?? undefined) }),
+        menu.length > 1 ? h(Five, { compact:true, name:t('qmp.effort') + ': ' + name, levels:menu, index:value,
+          inherited:state.inherited && draft === null, stopped,
+          disabled:stopped || !firstOn, preview:i=>{ editing.current=i; setDraft(i); }, commit, cancel, t }) :
+          h('span', { 'aria-hidden':true }),
+        h('button', { type: 'button', className: 'dsh-qmp-icon dsh-qmp-reset', disabled: !state.overridden,
+          title: t('qmp.reset'), 'aria-label': t('qmp.reset') + ': ' + name,
+          onClick: () => change(undefined) }, icon('M4 5v6h6M4.5 10a8 8 0 1 1 1.5 7'))));
+  });
+  function Quota({ provider, t }) {
+    const data = React.useContext(QuotaContext).get(provider);
+    const [now, setNow] = useState(() => Date.now());
+    const go = provider === 'opencode-go';
+    const relay = !go && provider !== 'deepseek-account';
+    // 到期只切换显示；切回页面或唤醒后重新核对时间。
+    useEffect(() => {
+      const deadline = quotaDeadline(data);
+      if (deadline === null) return undefined;
+      let timer;
+      function check() {
+        const current = Date.now();
+        const remaining = deadline - current;
+        setNow(current);
+        clearTimeout(timer);
+        if (remaining > 0) timer = setTimeout(check, remaining);
+      }
+      timer = setTimeout(check, Math.max(0, deadline - Date.now()));
+      document.addEventListener('visibilitychange', check);
+      window.addEventListener('focus', check);
+      window.addEventListener('pageshow', check);
+      return () => {
+        clearTimeout(timer);
+        document.removeEventListener('visibilitychange', check);
+        window.removeEventListener('focus', check);
+        window.removeEventListener('pageshow', check);
+      };
+    }, [data]);
+    const view = quotaDisplay(data, now);
+    if (!data || (relay && view.kind !== 'meters' && view.kind !== 'expired')) return null;
+    if (view.kind !== 'meters') return h('span', { role: 'status', className: 'dsh-qmp-quota' }, t(view.text));
+    return h('div', { role: 'status', className: 'dsh-qmp-quota dsh-qmp-amounts' },
+      go ? t('qmp.remaining') : null,
+      view.meters.map(({ label, value, percent, reset }, i) => h('span', { key: i, className: 'dsh-qmp-meter',
+          title: reset ? t('qmp.resets') + ': ' + new Date(reset).toLocaleString(t('host.lang')) : undefined }, t(label),
+          percent !== undefined && h('span', { className: 'dsh-qmp-gauge' }, h('span', { style: { width: percent + '%' } })),
+          h('b', { className: isBalance(label) ? 'dsh-qmp-balance' : undefined }, value))));
+  }
+  function ChannelSection({ heading, children, name, forceOpen, jump, provider, t }) {
+    const [collapsed, setCollapsed] = useState(false);
+    // 仅主动点目录时展开；滚动经过折叠组不改变用户的收起状态。
+    useLayoutEffect(() => {
+      if (jump?.id === provider) setCollapsed(false);
+    }, [jump, provider]);
+    const open = forceOpen || !collapsed;
+    return h('section', { className: 'dsh-qmp-channel', 'aria-label': name },
+      h('header', { className: 'dsh-qmp-channel-heading' },
+        h('button', { type: 'button', className: 'dsh-qmp-fold-toggle', 'aria-expanded': open,
+          'aria-disabled': forceOpen, onClick: () => { if (!forceOpen) setCollapsed(!collapsed); } },
+          heading, icon('M6 9l6 6 6-6')),
+        h(Quota, { provider, t })),
+      h('div', { className: 'dsh-qmp-fold' + (open ? ' is-open' : ''), 'aria-hidden': !open },
+        h('div', null, children)));
+  }
+  function WideBody({ channels, readQuota, channel, onChannel, favoriteCount, t, children, summary, notice }) {
+    const [results, setResults] = useState(() => new Map());
+    const [batch] = useState(() => createQuotaBatch(readQuota, (id, data) =>
+      setResults(prev => new Map(prev).set(id, data))));
+    useEffect(() => { batch.sync(channels); }, [batch, channels]);
+    return h(React.Fragment, null,
+      h('div', { className: 'dsh-qmp-wide-body' },
+        h(Sidebar, { channels, channel, onChannel, favoriteCount, t }),
+        h('div', { className: 'dsh-qmp-catalog' }, h(QuotaContext.Provider, { value: results }, children))),
+      h('footer', { className: 'dsh-qmp-wide-footer' },
+        h('span', { title: summary }, t('qmp.current') + ' · ' + summary),
+        notice ? h('span', { role: 'status' }, notice) : null));
+  }
+  return { icon, ModelEffort, ChannelSection, WideBody };
+}
+module.exports = { createExpanded, createQuotaBatch, channelModels, effortControls, preferenceControls, QUOTA_TTL_MS, isBalance, quotaFailure,
+  quotaDeadline, quotaExpired, quotaDisplay };
+
+return module.exports;})();
+    const sidebar = (function(){const module={exports:{}};
+'use strict';
+
+// 双视图左栏尺寸约定（CSS px）。组件内联控制宽度，CSS 只负责过渡与外观。
+const SIDEBAR_DEFAULT_WIDTH = 190;
+const SIDEBAR_MIN_WIDTH = 168;
+const SIDEBAR_MAX_WIDTH = 280;
+const SIDEBAR_RAIL_WIDTH = 44;
+const SIDEBAR_NARROW_BREAKPOINT = 700;
+const SIDEBAR_KEY_STEP = 16;
+const SIDEBAR_KEY_STEP_LARGE = 32;
+
+const SIDEBAR_ICONS = {
+  all: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
+  star: 'M12 2l3 6.4 7 1-5 5 1.2 7-6.2-3.3-6.2 3.3 1.2-7-5-5 7-1Z',
+  collapse: 'M14.5 6 8.5 12l6 6',
+  expand: 'M9.5 6l6 6-6 6',
+  menu: 'M4 6h16M4 12h16M4 18h10',
+};
+
+function clampSidebarWidth(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(value)));
+}
+
+// 分隔条的键盘模型：左右改宽，Home/End 到极值；其他键交还给页面滚动或焦点移动。
+function sidebarWidthForKey(width, key, shiftKey) {
+  const current = clampSidebarWidth(width);
+  const step = shiftKey ? SIDEBAR_KEY_STEP_LARGE : SIDEBAR_KEY_STEP;
+  if (key === 'ArrowLeft') return clampSidebarWidth(current - step);
+  if (key === 'ArrowRight') return clampSidebarWidth(current + step);
+  if (key === 'Home') return SIDEBAR_MIN_WIDTH;
+  if (key === 'End') return SIDEBAR_MAX_WIDTH;
+  return null;
+}
+
+// 由父容器（.dsh-qmp-wide-body）的实际内容宽度决定是否收为浮动菜单；未知宽度不误判。
+function isNarrowBody(width) {
+  return Number.isFinite(width) && width > 0 && width < SIDEBAR_NARROW_BREAKPOINT;
+}
+
+// 用前缀区分哨兵值与真实渠道 ID，避免名为 all/fav 的渠道和入口撞键。
+function channelItemKey(id) { return 'channel:' + String(id); }
+function channelSelectionKey(channel) {
+  if (channel === null) return 'fav';
+  if (channel === undefined || channel === '') return 'all';
+  return channelItemKey(channel);
+}
+
+function countModels(channel) {
+  return channel && Array.isArray(channel.models) ? channel.models.length : 0;
+}
+
+// 条目只描述渠道与计数；不持有模型数据或选择状态，点击时把原值交回 onChannel。
+function buildChannelItems(channels, favoriteCount, t) {
+  const list = Array.isArray(channels) ? channels : [];
+  const label = (key) => (typeof t === 'function' ? t(key) : key);
+  const stars = typeof favoriteCount === 'number' && Number.isFinite(favoriteCount)
+    ? Math.max(0, Math.floor(favoriteCount)) : 0;
+  const total = list.reduce((sum, channel) => sum + countModels(channel), 0);
+  const allLabel = label('qmp.allChannels'), favoritesLabel = label('qmp.favorites');
+  const items = [
+    { type: 'item', key: 'fav', value: null, label: favoritesLabel, count: stars, icon: 'star', title: favoritesLabel },
+    { type: 'divider', key: 'rule' },
+    { type: 'item', key: 'all', value: '', label: allLabel, count: total, icon: 'all', title: allLabel },
+  ];
+  for (const channel of list) {
+    if (!channel) continue;
+    const id = channel.id;
+    const name = typeof channel.name === 'string' && channel.name.trim() ? channel.name : String(id ?? '');
+    const title = name !== String(id ?? '') && String(id ?? '') ? name + ' · ' + id : name;
+    items.push({ type: 'item', key: channelItemKey(id), value: id, label: name,
+      count: countModels(channel), icon: null, title });
+  }
+  return items;
+}
+
+function nextItemIndex(key, current, length) {
+  if (!Number.isInteger(length) || length <= 0) return -1;
+  if (key === 'Home') return 0;
+  if (key === 'End') return length - 1;
+  const from = Number.isInteger(current) && current >= 0 && current < length ? current : -1;
+  if (key === 'ArrowDown') return from < 0 ? 0 : (from + 1) % length;
+  if (key === 'ArrowUp') return from < 0 ? length - 1 : (from - 1 + length) % length;
+  return -1;
+}
+
+function isInsideEvent(event, node) {
+  if (!event || !node) return false;
+  const native = event.nativeEvent || event;
+  const path = typeof native.composedPath === 'function' ? native.composedPath() : [];
+  if (path.includes(node)) return true;
+  return !!(event.target && typeof node.contains === 'function' && node.contains(event.target));
+}
+
+/** 宿主注入 React；只导出组件工厂，不引入第二份 React 或任何运行时依赖。 */
+function createSidebar(React) {
+  const { createElement: h, useState, useRef, useEffect, useLayoutEffect, useId } = React;
+
+  function SidebarIcon({ name, filled }) {
+    if (!name) return null;
+    return h('span', { className: 'dsh-qmp-side-icon', 'aria-hidden': 'true' },
+      h('svg', { viewBox: '0 0 24 24', width: 16, height: 16, fill: filled ? 'currentColor' : 'none',
+        stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': 'true', focusable: 'false' }, h('path', { d: SIDEBAR_ICONS[name] })));
+  }
+
+  // 内联导航与窄态浮层共用同一份结构；各自测量并滑动自己的选中背景。
+  function ChannelList({ items, activeKey, firstKey, activeExists, onSelect, variant, t }) {
+    const listRef = useRef(null), itemRefs = useRef(new Map());
+    const [indicator, setIndicator] = useState(null);
+    const measure = () => {
+      const el = itemRefs.current.get(activeKey);
+      if (!el) { setIndicator(null); return; }
+      const top = el.offsetTop, height = el.offsetHeight;
+      if (!height) { setIndicator(null); return; }
+      setIndicator(prev => prev && prev.top === top && prev.height === height ? prev : { top, height });
+    };
+    // 每次提交后复核一次：渠道增删、宽度变化导致折行时，指示器都跟随真实几何。
+    useLayoutEffect(measure);
+    useLayoutEffect(() => {
+      const active = itemRefs.current.get(activeKey);
+      const scroll = active?.closest('.dsh-qmp-side-inner, .dsh-qmp-side-flyout');
+      if (!scroll || scroll.scrollHeight <= scroll.clientHeight) return;
+      const bounds = scroll.getBoundingClientRect(), item = active.getBoundingClientRect();
+      if (item.top < bounds.top) scroll.scrollTop += item.top - bounds.top;
+      else if (item.bottom > bounds.bottom) scroll.scrollTop += item.bottom - bounds.bottom;
+    }, [activeKey]);
+    useEffect(() => {
+      const list = listRef.current;
+      if (!list) return undefined;
+      const win = list.ownerDocument && list.ownerDocument.defaultView;
+      const RO = win && win.ResizeObserver;
+      if (typeof RO !== 'function') return undefined;
+      const observer = new RO(measure);
+      observer.observe(list);
+      return () => observer.disconnect();
+    }, [activeKey]);
+    const isMenu = variant === 'menu';
+    function renderItem(item) {
+        if (item.type === 'divider') {
+          return h('div', { key: item.key, className: 'dsh-qmp-side-rule',
+            role: isMenu ? 'separator' : undefined, 'aria-hidden': isMenu ? undefined : 'true' });
+        }
+        const active = item.key === activeKey;
+        const tabIndex = isMenu ? (active || (!activeExists && item.key === firstKey) ? 0 : -1) : undefined;
+        return h('button', {
+          key: item.key, type: 'button', className: 'dsh-qmp-side-item', 'data-qmp-side-item': '',
+          'data-qmp-side-key': item.key, 'data-qmp-active': active ? 'true' : undefined,
+          'aria-pressed': isMenu ? undefined : active,
+          role: isMenu ? 'menuitemradio' : undefined, 'aria-checked': isMenu ? active : undefined,
+          tabIndex, title: item.title,
+          ref: (el) => { if (el) itemRefs.current.set(item.key, el); else itemRefs.current.delete(item.key); },
+          onClick: () => onSelect(item),
+        },
+        h(SidebarIcon, { name: item.icon, filled: active && item.key === 'fav' }),
+        h('span', { className: 'dsh-qmp-side-label' }, item.label),
+        (item.key === 'fav' || item.key === 'all') && h('span', { className: 'dsh-qmp-side-count' }, String(item.count)));
+    }
+    return h('div', { className: 'dsh-qmp-side-track', ref: listRef },
+      indicator ? h('span', { className: 'dsh-qmp-side-indicator', 'data-qmp-side-indicator': '',
+        'aria-hidden': 'true', style: { height: indicator.height, transform: 'translateY(' + indicator.top + 'px)' } }) : null,
+      renderItem(items[0]), renderItem(items[1]),
+      h('div', { role: 'group', 'aria-label': t('qmp.allChannels'), className: 'dsh-qmp-side-group' },
+        renderItem(items[2]), h('div', { className: 'dsh-qmp-side-children' }, items.slice(3).map(renderItem))));
+  }
+
+  return function Sidebar(props) {
+    const { channels = [], channel = '', onChannel, favoriteCount = 0, t } = props;
+    const translate = typeof t === 'function' ? t : (key) => key;
+    const [narrow, setNarrow] = useState(false);
+    const [collapsed, setCollapsed] = useState(false);
+    const [width, setWidth] = useState(SIDEBAR_DEFAULT_WIDTH);
+    const [resizing, setResizing] = useState(false);
+    const [flyoutOpen, setFlyoutOpen] = useState(false);
+    const rootRef = useRef(null), triggerRef = useRef(null), menuRef = useRef(null);
+    const collapseRef = useRef(null), expandRef = useRef(null);
+    const dragRef = useRef(null), narrowRef = useRef(false);
+    const restoreToggleFocus = useRef(false), pendingModeFocus = useRef(null);
+    const uid = useId();
+    const headingId = uid + '-side-heading', navId = uid + '-side-nav', menuId = uid + '-side-menu';
+    const items = buildChannelItems(channels, favoriteCount, translate);
+    const activeKey = channelSelectionKey(channel);
+    const activeExists = items.some(item => item.type === 'item' && item.key === activeKey);
+    const firstKey = items.find(item => item.type === 'item')?.key;
+
+    // 观察父容器实际宽度：窄窗自动切换为浮动触发按钮，回到宽态时沿用原宽度与收折状态。
+    useLayoutEffect(() => {
+      const root = rootRef.current;
+      const parent = root && root.parentElement;
+      if (!root || !parent) return undefined;
+      const win = root.ownerDocument && root.ownerDocument.defaultView;
+      const measure = () => {
+        const next = isNarrowBody(parent.clientWidth);
+        if (next === narrowRef.current) return;
+        const active = root.ownerDocument.activeElement;
+        if (active && root.contains(active)) pendingModeFocus.current = next ? 'trigger' : 'sidebar';
+        if (next) {
+          dragRef.current = null;
+          setResizing(false);
+        }
+        narrowRef.current = next;
+        setNarrow(next);
+      };
+      measure();
+      const RO = win && win.ResizeObserver;
+      if (typeof RO === 'function') {
+        const observer = new RO(measure);
+        observer.observe(parent);
+        return () => observer.disconnect();
+      }
+      if (win) { win.addEventListener('resize', measure); return () => win.removeEventListener('resize', measure); }
+      return undefined;
+    }, []);
+
+    // 呼吸点：布局切换若带走了焦点，落到新形态里语义相同的控件上。
+    useLayoutEffect(() => {
+      const pending = pendingModeFocus.current;
+      if (!pending) return;
+      pendingModeFocus.current = null;
+      const root = rootRef.current;
+      if (!root) return;
+      if (pending === 'trigger') { triggerRef.current?.focus({ preventScroll: true }); return; }
+      const target = collapsed ? expandRef.current
+        : (root.querySelector('[data-qmp-active="true"]') || root.querySelector('[data-qmp-side-item]'));
+      (target || collapseRef.current)?.focus({ preventScroll: true });
+    }, [narrow]);
+
+    // 手动收折：原宽度保留，焦点移到当前可见的切换按钮。
+    useLayoutEffect(() => {
+      if (!restoreToggleFocus.current) return;
+      restoreToggleFocus.current = false;
+      (collapsed ? expandRef.current : collapseRef.current)?.focus({ preventScroll: true });
+    }, [collapsed]);
+
+    useEffect(() => {
+      if (narrow || !flyoutOpen) return;
+      setFlyoutOpen(false);
+    }, [narrow, flyoutOpen]);
+
+    // 浮层打开时先于主组件的 document capture 收下 Escape，只关浮层并把焦点还给触发按钮。
+    useEffect(() => {
+      if (!flyoutOpen || !narrow) return undefined;
+      const root = rootRef.current;
+      const win = root && root.ownerDocument && root.ownerDocument.defaultView;
+      if (!win) return undefined;
+      const onKeyDown = (event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeFlyout(true);
+      };
+      win.addEventListener('keydown', onKeyDown, true);
+      return () => win.removeEventListener('keydown', onKeyDown, true);
+    }, [flyoutOpen, narrow]);
+
+    // 外部指针按下关闭菜单；若焦点原本在菜单里，先交给触发按钮，再让本次点击的默认聚焦继续。
+    useEffect(() => {
+      if (!flyoutOpen || !narrow) return undefined;
+      const root = rootRef.current;
+      const doc = root && root.ownerDocument;
+      if (!doc) return undefined;
+      const onPointerDown = (event) => {
+        if (isInsideEvent(event, root)) return;
+        const active = doc.activeElement;
+        closeFlyout(!!(active && root.contains(active)));
+      };
+      doc.addEventListener('pointerdown', onPointerDown, true);
+      return () => doc.removeEventListener('pointerdown', onPointerDown, true);
+    }, [flyoutOpen, narrow]);
+
+    // 菜单打开后聚焦当前渠道；无当前项时落在第一项。
+    useLayoutEffect(() => {
+      if (!flyoutOpen || !narrow) return;
+      const menu = menuRef.current;
+      if (!menu) return;
+      const target = menu.querySelector('[data-qmp-active="true"]') || menu.querySelector('[role="menuitemradio"]');
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: 'nearest' });
+    }, [flyoutOpen, narrow]);
+
+    // 拖宽期间禁止全页选中文本，并显示统一的调整列宽光标；卸载时恢复。
+    useEffect(() => {
+      if (!resizing) return undefined;
+      const root = rootRef.current;
+      const html = root && root.ownerDocument && root.ownerDocument.documentElement;
+      if (!html) return undefined;
+      html.classList.add('dsh-qmp-side-resizing');
+      return () => html.classList.remove('dsh-qmp-side-resizing');
+    }, [resizing]);
+
+    function closeFlyout(restoreFocus) {
+      setFlyoutOpen(false);
+      if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
+    }
+    function toggleFlyout() {
+      if (flyoutOpen) closeFlyout(true);
+      else setFlyoutOpen(true);
+    }
+    function handleSelect(item) {
+      if (typeof onChannel === 'function') onChannel(item.value);
+      if (narrow) closeFlyout(true);
+    }
+    function toggleCollapsed() {
+      restoreToggleFocus.current = true;
+      setCollapsed(value => !value);
+    }
+    function handleResizeStart(event) {
+      if (event.button !== undefined && event.button !== 0) return;
+      event.preventDefault();
+      if (typeof event.currentTarget.focus === 'function') event.currentTarget.focus({ preventScroll: true });
+      dragRef.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: width };
+      if (typeof event.currentTarget.setPointerCapture === 'function') event.currentTarget.setPointerCapture(event.pointerId);
+      setResizing(true);
+    }
+    function handleResizeMove(event) {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      setWidth(clampSidebarWidth(drag.startWidth + event.clientX - drag.startX));
+    }
+    function handleResizeEnd(event) {
+      const drag = dragRef.current;
+      if (!drag || (event && event.pointerId !== undefined && drag.pointerId !== event.pointerId)) return;
+      dragRef.current = null;
+      setResizing(false);
+      const target = event && event.currentTarget;
+      if (target && typeof target.hasPointerCapture === 'function' && typeof target.releasePointerCapture === 'function' &&
+        target.hasPointerCapture(drag.pointerId)) target.releasePointerCapture(drag.pointerId);
+    }
+    function handleResizerKeyDown(event) {
+      const next = sidebarWidthForKey(width, event.key, event.shiftKey);
+      if (next === null) return;
+      event.preventDefault();
+      setWidth(next);
+    }
+    function handleTriggerKeyDown(event) {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      event.preventDefault();
+      setFlyoutOpen(true);
+    }
+    function moveFocus(event, selector) {
+      const scope = event.currentTarget;
+      const controls = Array.from(scope.querySelectorAll(selector));
+      const index = controls.indexOf(scope.ownerDocument.activeElement);
+      const next = nextItemIndex(event.key, index, controls.length);
+      if (next < 0) return false;
+      event.preventDefault();
+      controls[next].focus({ preventScroll: true });
+      controls[next].scrollIntoView({ block: 'nearest' });
+      return true;
+    }
+    function handleNavKeyDown(event) { moveFocus(event, '[data-qmp-side-item]'); }
+    function handleMenuKeyDown(event) {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeFlyout(true); return; }
+      if (event.key === 'Tab') { event.preventDefault(); closeFlyout(true); return; }
+      moveFocus(event, '[role="menuitemradio"]');
+    }
+
+    if (narrow) {
+      return h('aside', { className: 'dsh-qmp-sidebar is-narrow', ref: rootRef, 'data-qmp-sidebar': 'floating' },
+        h('button', { type: 'button', className: 'dsh-qmp-side-trigger', ref: triggerRef,
+          'aria-haspopup': 'menu', 'aria-expanded': flyoutOpen, 'aria-controls': flyoutOpen ? menuId : undefined,
+          'aria-label': translate('qmp.channelsMenu'), title: translate('qmp.channelsMenu'),
+          onClick: toggleFlyout, onKeyDown: handleTriggerKeyDown },
+          h(SidebarIcon, { name: 'menu' })),
+        flyoutOpen ? h('div', { className: 'dsh-qmp-side-flyout', id: menuId, ref: menuRef, role: 'menu',
+          'aria-label': translate('qmp.channel'), 'data-qmp-flyout': 'open', onKeyDown: handleMenuKeyDown },
+          h(ChannelList, { items, activeKey, firstKey, activeExists, onSelect: handleSelect, variant: 'menu', t: translate })) : null);
+    }
+
+    const widthStyle = { width: width + 'px' };
+    return h('aside', { ref: rootRef, 'data-qmp-sidebar': collapsed ? 'collapsed' : 'expanded',
+      className: 'dsh-qmp-sidebar' + (collapsed ? ' is-collapsed' : '') + (resizing ? ' is-resizing' : ''),
+      style: { width: (collapsed ? SIDEBAR_RAIL_WIDTH : width) + 'px' } },
+        h('div', { className: 'dsh-qmp-side-inner', style: widthStyle, 'aria-hidden': collapsed },
+        h('div', { className: 'dsh-qmp-side-head' },
+          h('span', { className: 'dsh-qmp-side-caption', id: headingId }, translate('qmp.channels')),
+          h('button', { type: 'button', className: 'dsh-qmp-side-collapse', ref: collapseRef,
+            'aria-label': translate('qmp.collapseSidebar'), title: translate('qmp.collapseSidebar'),
+            'aria-expanded': true, 'aria-controls': navId, onClick: toggleCollapsed },
+            h(SidebarIcon, { name: 'collapse' }))),
+        h('nav', { className: 'dsh-qmp-side-nav', id: navId, 'aria-labelledby': headingId, onKeyDown: handleNavKeyDown },
+          h(ChannelList, { items, activeKey, firstKey, activeExists, onSelect: handleSelect, variant: 'nav', t: translate }))),
+      h('div', { className: 'dsh-qmp-side-rail', 'aria-hidden': !collapsed },
+        h('button', { type: 'button', className: 'dsh-qmp-side-expand', ref: expandRef,
+          'aria-label': translate('qmp.expandSidebar'), title: translate('qmp.expandSidebar'),
+          'aria-expanded': false, 'aria-controls': navId, tabIndex: collapsed ? 0 : -1, onClick: toggleCollapsed },
+          h(SidebarIcon, { name: 'expand' })),
+        h('span', { className: 'dsh-qmp-side-rail-label', 'aria-hidden': 'true' }, translate('qmp.channels'))),
+      h('div', { className: 'dsh-qmp-side-resizer', role: 'separator', 'aria-orientation': 'vertical',
+        'aria-label': translate('qmp.resizeSidebar'), title: translate('qmp.resizeSidebar'),
+        'aria-valuemin': SIDEBAR_MIN_WIDTH, 'aria-valuemax': SIDEBAR_MAX_WIDTH, 'aria-valuenow': width,
+        'aria-controls': navId, tabIndex: collapsed ? -1 : 0,
+        onPointerDown: handleResizeStart, onPointerMove: handleResizeMove, onPointerUp: handleResizeEnd,
+        onPointerCancel: handleResizeEnd, onLostPointerCapture: handleResizeEnd,
+        onKeyDown: handleResizerKeyDown, onDoubleClick: () => setWidth(SIDEBAR_DEFAULT_WIDTH) }));
+  };
+}
+
+module.exports = {
+  createSidebar, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_RAIL_WIDTH,
+  SIDEBAR_NARROW_BREAKPOINT, SIDEBAR_KEY_STEP, SIDEBAR_KEY_STEP_LARGE, SIDEBAR_ICONS,
+  clampSidebarWidth, sidebarWidthForKey, isNarrowBody, channelItemKey, channelSelectionKey,
+  buildChannelItems, nextItemIndex, isInsideEvent,
+};
+
+return module.exports;})();
+    const { createQuotaReader } = (function(){const module={exports:{}};
+'use strict';
+
+// 只读取宿主公开的官方账号余额；无账号 UI、remote.account 或 locale 时不发起读取。
+const ACCOUNT_PROVIDER = 'deepseek-account';
+const BALANCE_LABEL = 'qmp.balance';
+const BONUS_LABEL = 'qmp.bonus';
+const DECIMAL = /^(-?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i;
+
+function protocolError() {
+  return new Error('account balance protocol');
+}
+
+// 与 Platform Web 的 big.js 输入兼容，拆成符号、有效数字和十进制位数，避免浮点误差。
+function parseAmount(amount) {
+  if (typeof amount !== 'string') throw protocolError();
+  const match = DECIMAL.exec(amount);
+  if (!match) throw protocolError();
+  const fraction = match[3] === undefined ? (match[4] || '') : match[3];
+  let digits = ((match[2] || '') + fraction).replace(/^0+/, '');
+  if (digits === '') return { negative: false, digits: '', scale: 0 };
+  const exponent = Number(match[5] || 0);
+  if (!Number.isSafeInteger(exponent)) throw protocolError();
+  let scale = fraction.length - exponent;
+  const trimmed = digits.replace(/0+$/, '');
+  scale -= digits.length - trimmed.length;
+  if (!Number.isSafeInteger(scale)) throw protocolError();
+  return { negative: match[1] === '-', digits: trimmed, scale };
+}
+
+// 官方 formatBalance：正数向零截到分，负数绝对值四舍五入到分，不足一分按一分方向展示。
+function formatAmount(amount, symbol) {
+  const { negative, digits, scale } = amount;
+  if (digits === '') return symbol + '0.00';
+  if (scale - 2 >= digits.length) return negative ? '-' + symbol + '0.01' : '<' + symbol + '0.01';
+  const shift = 2 - scale;
+  let cents;
+  if (shift >= 0) {
+    cents = BigInt(digits) * 10n ** BigInt(shift);
+  } else {
+    const drop = -shift;
+    if (digits.length < drop) {
+      cents = 0n;
+    } else if (digits.length === drop) {
+      cents = negative && digits[0] >= '5' ? 1n : 0n;
+    } else {
+      const kept = digits.slice(0, digits.length - drop);
+      cents = BigInt(kept);
+      if (negative && digits[digits.length - drop] >= '5') cents += 1n;
+    }
+  }
+  const text = cents.toString().padStart(3, '0');
+  const integer = text.slice(0, -2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return (negative ? '-' : '') + symbol + integer + '.' + text.slice(-2);
+}
+
+function readWallet(wallet) {
+  if (!wallet || typeof wallet !== 'object') throw protocolError();
+  const symbol = wallet.currency === 'CNY' ? '¥' : wallet.currency === 'USD' ? '$' : undefined;
+  if (symbol === undefined) throw protocolError();
+  return { symbol, amount: parseAmount(wallet.balance) };
+}
+
+function createQuotaReader(ctx) {
+  return async function readQuota(providerId) {
+    if (providerId !== ACCOUNT_PROVIDER) return [];
+    if (!ctx || typeof ctx.get !== 'function') return [];
+    const accountUi = ctx.get('accountUi');
+    const locale = ctx.get('locale');
+    const account = ctx.get('remote.account') ?? ctx.get('remote')?.account;
+    if (!accountUi || typeof accountUi.clientMetadata !== 'function'
+      || !account || typeof account.getBalance !== 'function'
+      || !locale || typeof locale.getSnapshot !== 'function') return [];
+    const snapshot = locale.getSnapshot();
+    const active = snapshot && snapshot.active;
+    if (typeof active !== 'string') return [];
+    // 复用官方账号 UI 的客户端标识生成器；传输失败、未授权或协议异常都交给调用方处理。
+    let metadata, result;
+    try { metadata = accountUi.clientMetadata(active); }
+    catch { throw new Error('account metadata'); }
+    try { result = await account.getBalance(metadata); }
+    catch { throw new Error('account transport'); }
+    if (!result || result.ok !== true) throw new Error(result?.error?.code === 'remote-access/denied' ? 'account denied' : 'account transport');
+    const balance = result.value;
+    if (balance === null) return [];
+    return walletRows(balance);
+  };
+}
+
+function walletRows(balance) {
+    if (!balance || typeof balance !== 'object') throw protocolError();
+    if (balance.status === 'failed') throw new Error('account balance failed');
+    if (balance.status !== 'ready' || !Array.isArray(balance.value) || !Array.isArray(balance.bonusWallets)) {
+      throw protocolError();
+    }
+    const rows = [];
+    for (const wallet of balance.value) {
+      const { symbol, amount } = readWallet(wallet);
+      rows.push({ label: BALANCE_LABEL, value: formatAmount(amount, symbol) });
+    }
+    for (const wallet of balance.bonusWallets) {
+      const { symbol, amount } = readWallet(wallet);
+      if (amount.digits !== '' && !amount.negative) {
+        rows.push({ label: BONUS_LABEL, value: formatAmount(amount, symbol) });
+      }
+    }
+    return rows;
+}
+
+module.exports = { createQuotaReader };
+
+return module.exports;})();
+    const view = (function(){const module={exports:{}};
 'use strict';
 
 // 双栏优先贴近入口；窗口虽够宽但会把主层挪远时，改用同位二级层。
@@ -192,18 +1197,24 @@ function horizontalLayout(viewport, anchor, expanded) {
 function panelLayout(viewport, anchor) {
   const { width, left, side } = horizontalLayout(viewport.width, anchor.left, true);
   const above = anchor.top >= Math.min(360, viewport.height * 0.55);
-  const available = Math.max(1, above ? anchor.top - 16 : viewport.height - anchor.bottom - 16);
-  const height = Math.min(560, available);
-  const top = above ? Math.max(8, anchor.top - 8 - height) : anchor.bottom + 8;
-  return { width, left, side, top, height };
+  const edge = above ? viewport.height - anchor.top + 8 : anchor.bottom + 8;
+  const maxHeight = Math.max(1, viewport.height - edge - 8);
+  const height = Math.min(560, maxHeight);
+  const top = above ? viewport.height - edge - height : edge;
+  return { width, left, side, top, height, above, edge, maxHeight };
 }
-// 主层不使用右侧目录的 560px 预算，也不锁住首次高度。只受实际窗口边缘约束。
-function primaryGeometry(position, contentHeight, preferredTop = null) {
+// 只固定靠近入口的一边，让浏览器在同一帧按内容向另一边伸缩。
+function primaryGeometry(position) {
   if (!position) return {};
-  const maxHeight = Math.max(1, position.viewportHeight - 16);
-  const height = Math.min(maxHeight, contentHeight ?? maxHeight);
-  const anchorTop = position.above ? position.anchorTop - height - 8 : position.anchorBottom + 8;
-  return { top: Math.max(8, Math.min(preferredTop ?? anchorTop, position.viewportHeight - height - 8)), maxHeight };
+  return { [position.above ? 'bottom' : 'top']: position.edge, maxHeight: position.maxHeight };
+}
+function settingsGeometry(position) {
+  if (!position) return { visibility: 'hidden' };
+  const { side, width, left, above, edge, maxHeight } = position;
+  if (side === 'inside') return { position: 'fixed', left, width, ...primaryGeometry(position) };
+  // 以主面板为定位容器，始终从齿轮所在的顶边展开。向上弹出时可利用主面板下方的余量。
+  return { position: 'absolute', top: 0, left: width + 8, width,
+    maxHeight: above ? `calc(100% + ${edge - 8}px)` : maxHeight };
 }
 function sameLayout(a, b) {
   return !!a && Object.keys(b).every((key) => a[key] === b[key]);
@@ -223,9 +1234,11 @@ function tabStops(elements) {
   for (const el of elements) if (el.type === 'radio' && el.name && (el.checked || !chosen.has(el.name))) chosen.set(el.name, el);
   return elements.filter(el => el.type !== 'radio' || !el.name || chosen.get(el.name) === el);
 }
-// 请求仍会由宿主正常完成，但旧请求不能关闭后来重新打开的搜索层。
-function shouldCloseSearch(requestEpoch, currentEpoch, panelOpen, searchOpen) {
-  return requestEpoch === currentEpoch && !!panelOpen && !!searchOpen;
+function unstarredCurrent(current, models, favorites) {
+  if (!current?.provider || !current.model) return null;
+  const matches = m => m.provider === current.provider && m.id === current.model;
+  if (favorites.some(matches)) return null;
+  return models.find(matches) || { provider: current.provider, id: current.model, name: current.model, missing: true };
 }
 
 // 保留渠道原始顺序与准确 ID；同名渠道不能合并，搜索结果也仍按渠道呈现。
@@ -243,15 +1256,16 @@ function providerLabel(model) {
     ? model.providerName + ' · ' + model.provider : model.provider;
 }
 // 入口摘要只读宿主已生效的档位；不能用滑块 preview，把尚未提交/失败的调整显示成已生效。
-function triggerSummary(modelName, levels, effortIndex, emptyLabel, savedEffort) {
+function triggerSummary(modelName, levels, effortIndex, emptyLabel, savedEffort, provider, retainedLabel) {
   const hasModel = typeof modelName === 'string' && modelName.length > 0;
   const model = hasModel ? modelName : emptyLabel;
   // 目录更新可能移除历史档位。显示当前值时保留它的 ID，不能拿“切模型时回退”冒充已生效默认档。
-  const saved = hasModel && levels.length > 0 && typeof savedEffort === 'string' && savedEffort.trim() ? savedEffort : undefined;
+  const saved = hasModel && (levels.length > 0 || retainedLabel) && typeof savedEffort === 'string' && savedEffort.trim() ? savedEffort : undefined;
   const level = saved !== undefined ? levels.find(item => item.id === saved)
     : hasModel && Number.isInteger(effortIndex) && effortIndex >= 0 ? levels[effortIndex] : undefined;
-  const effort = typeof level?.label === 'string' ? level.label : saved ?? '';
-  return { model, effort, text: effort ? model + ' · ' + effort : model };
+  const effort = typeof level?.label === 'string' ? level.label : saved ? retainedLabel || saved : '';
+  const channel = hasModel && provider ? provider : '';
+  return { model, effort, channel, text: [channel, model, effort].filter(Boolean).join(' · ') };
 }
 function favoriteDrop(y, rows) {
   if (!rows.length) return null;
@@ -259,8 +1273,21 @@ function favoriteDrop(y, rows) {
   return { key: row.key, edge: y < (row.top + row.bottom) / 2 ? 'before' : 'after' };
 }
 
+// 顶部保留「全部渠道」，到底时短分组即使无法贴顶也能选中。
+function visibleChannel(sections, scrollTop, remaining) {
+  if (!sections.length || scrollTop <= 1) return '';
+  if (remaining <= 1) return sections[sections.length - 1].id;
+  let active = sections[0].id;
+  for (const section of sections) {
+    if (section.top > 48) break;
+    active = section.id;
+  }
+  return active;
+}
+
 /** Host owns persistence, locale lookup, CSS injection and key={sessionId}. */
-function createView(React, createPortal) {
+function createView(React, createPortal, { createExpanded, createSidebar, channelModels, Five }) {
+  const { icon, ModelEffort, ChannelSection, WideBody } = createExpanded(React, createSidebar(React), Five);
   const { createElement: h, useState, useRef, useEffect, useLayoutEffect, useId, useMemo } = React;
   const pairKey = (m) => JSON.stringify([m.provider, m.id]);
   const same = (a, b) => !!a && !!b && a.provider === b.provider && a.id === b.id;
@@ -271,27 +1298,31 @@ function createView(React, createPortal) {
       onEffort, onMove, maxFavorites, teamNode, settingsNode, locked, pending, loading, error, reload, t, onOpen } = props;
     const [open, setOpen] = useState(false);
     const [searchOpen, setSearchOpen] = useState(false);
+    const [wide, setWide] = useState(false);
+    const expandRef = useRef(null), resultsRef = useRef(null);
+    const [notice, setNotice] = useState('');
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [query, setQuery] = useState('');
     const [channel, setChannel] = useState('');
+    const [jump, setJump] = useState(null);
+    const pinnedScroll = useRef(null);
     const [drag, setDrag] = useState(null);
     const [orderNotice, setOrderNotice] = useState('');
     const dragRef = useRef(null), dragFrame = useRef(null);
     const [replacement, setReplacement] = useState(null);
-    const [preview, setPreview] = useState(effortIndex);
+    // 仅拖动或提交中显示临时档位；空闲时始终读当前会话，不再复制一份已保存值。
+    const [preview, setPreview] = useState(null);
     const [busy, setBusy] = useState(false);
-    const [localError, setLocalError] = useState('');
+    const [localError, setLocalError] = useState(false);
     const [position, setPosition] = useState(null);
-    const [primaryHeight, setPrimaryHeight] = useState(null);
-    const primaryTopRef = useRef(null);
     const rootRef = useRef(null), triggerRef = useRef(null), panelRef = useRef(null);
     const searchRef = useRef(null), searchButtonRef = useRef(null), inputRef = useRef(null);
     const settingsRef = useRef(null), settingsButtonRef = useRef(null);
-    const mounted = useRef(false), inFlight = useRef(false), previewRef = useRef(effortIndex);
-    const editing = useRef(false), openRef = useRef(false), searchOpenRef = useRef(false), settingsOpenRef = useRef(false), searchEpoch = useRef(0);
+    const mounted = useRef(false), inFlight = useRef(false), previewRef = useRef(null);
+    const openRef = useRef(false), searchOpenRef = useRef(false), settingsOpenRef = useRef(false), searchEpoch = useRef(0);
     const latest = useRef(props); latest.current = props;
     // 档位 ID 属于提供方，不假定其不含分隔符；二义签名会漏掉目录变更。
-    const levelSignature = JSON.stringify(levels.map((level) => level.id));
+    const levelSignature = JSON.stringify(levels.map(level => [level.id, level.disabled]));
     const roots = () => [rootRef.current, panelRef.current, searchRef.current, settingsRef.current];
     const isolation = { onPointerDown: stopComposerEvent, onMouseDown: stopComposerEvent, onClick: stopComposerEvent,
       'data-composer-overlay': true };
@@ -300,16 +1331,44 @@ function createView(React, createPortal) {
     const translate = (key) => t('qmp.' + key);
     const favoritePairs = favs.filter((m, i, all) => all.findIndex((x) => same(x, m)) === i).slice(0, maxFavorites);
     const favoriteModels = favoritePairs.map((pair) => models.find((m) => same(m, pair)) || { ...pair, name: pair.id, missing: true });
+    const currentExtra = unstarredCurrent(current, models, favoritePairs);
     const disabled = remoteBlocked(locked, pending, busy);
-    const validEffort = levels.length > 0 && Number.isInteger(effortIndex) && effortIndex >= 0 && effortIndex < levels.length;
-    const trigger = triggerSummary(modelName, levels, effortIndex, translate('chooseModel'), current?.reasoningEffort);
-    const safePreview = Number.isInteger(preview) ? Math.max(0, Math.min(levels.length - 1, preview)) : 0;
+    const validEffort = levels.length > 0 && (!!levels[effortIndex] || !!props.retainedLabel);
+    const trigger = triggerSummary(modelName, levels, effortIndex, translate('chooseModel'), current?.reasoningEffort, current?.provider, props.retainedLabel);
+    const safePreview = preview !== null && levels[preview] ? preview : effortIndex;
+    const inherited = preview === null && props.effortInherited;
+    const effortLabel = (inherited ? props.effortDefault : undefined) ?? levels[safePreview]?.label ?? props.retainedLabel ?? props.effortNotice ?? translate('noEffort');
     const normalizedQuery = useMemo(() => query.trim().toLocaleLowerCase(), [query]);
     const channels = useMemo(() => groupChannels(models), [models]);
-    const filtered = useMemo(() => searchOpen ? models.filter((m) =>
-      (!channel || channel === m.provider) && [m.name, m.id, m.provider, m.providerName].join(' ').toLocaleLowerCase().includes(normalizedQuery)) : [],
-    [models, normalizedQuery, searchOpen, channel]);
+    // 宽版渠道是目录锚点，不是过滤条件。滚动高亮不能反过来重建列表。
+    const scope = wide && channel !== null ? '' : channel;
+    const filtered = useMemo(() => searchOpen ? channelModels(models, scope, favs, normalizedQuery) : [],
+      [models, normalizedQuery, searchOpen, scope, favs]);
     const groups = useMemo(() => groupChannels(filtered), [filtered]);
+    useLayoutEffect(() => {
+      pinnedScroll.current = null;
+      if (resultsRef.current) resultsRef.current.scrollTop = 0;
+    }, [scope, normalizedQuery, wide]);
+    function navigateChannel(id) {
+      if (id && !groups.some(g => g.id === id)) setQuery('');
+      setChannel(id); setJump({ id });
+    }
+    useLayoutEffect(() => {
+      const list = resultsRef.current;
+      if (!wide || !jump || !list) return;
+      const index = groups.findIndex(g => g.id === jump.id);
+      const section = index < 0 ? null : list.children[index];
+      list.scrollTop = section ? list.scrollTop + section.getBoundingClientRect().top - list.getBoundingClientRect().top : 0;
+      pinnedScroll.current = list.scrollTop;
+    }, [jump, wide]);
+    function followChannel(event) {
+      const list = event.currentTarget;
+      if (channel === null || list.scrollTop === pinnedScroll.current) return;
+      pinnedScroll.current = null;
+      const top = list.getBoundingClientRect().top;
+      const sections = groups.map((g, i) => ({ id: g.id, top: list.children[i].getBoundingClientRect().top - top }));
+      setChannel(visibleChannel(sections, list.scrollTop, list.scrollHeight - list.clientHeight - list.scrollTop));
+    }
     useEffect(() => { if (channel && !channels.some(g => g.id === channel)) setChannel(''); }, [channels, channel]);
 
     // 取消、松手和卸载共用资源回收；卸载路径不再调用 setState。
@@ -323,9 +1382,9 @@ function createView(React, createPortal) {
     function moveFavorite(source, target, edge) {
       try {
         const ok = latest.current.onMove(source, target, edge);
-        setLocalError(ok ? '' : translate('operationFailed'));
-        if (ok) setOrderNotice(translate('orderSaved') + ': ' + (source.name || source.id));
-      } catch (_) { setLocalError(translate('operationFailed')); }
+        setLocalError(!ok);
+        if (ok) setOrderNotice(source.name || source.id);
+      } catch (_) { setLocalError(true); }
     }
     function dragTarget(state, scroll) {
       const panel = panelRef.current, scroller = panel?.querySelector('.dsh-qmp-favorites');
@@ -402,11 +1461,11 @@ function createView(React, createPortal) {
     // 指针捕获只发生于独立手柄；跨会话卸载和取消都不得落盘。
     useEffect(() => clearDrag, []);
 
-    function closeSearch(restore) {
+    function closeSearch() {
       searchEpoch.current++;
       searchOpenRef.current = false;
-      setSearchOpen(false); setReplacement(null);
-      if (restore && searchButtonRef.current) searchButtonRef.current.focus({ preventScroll: true });
+      setSearchOpen(false); setReplacement(null); setWide(false); setNotice('');
+      setJump(null); setChannel(previous => previous === null || previousSide.current === 'wide' ? '' : previous);
     }
     function closeSettings(restore) {
       settingsOpenRef.current = false; setSettingsOpen(false);
@@ -414,22 +1473,28 @@ function createView(React, createPortal) {
     }
     function closePanel(restore) {
       openRef.current = false;
-      cancelDrag(); setOpen(false); setPosition(null); closeSearch(false); closeSettings(false); setQuery(''); setChannel('');
-      editing.current = false; previewRef.current = effortIndex; setPreview(effortIndex);
+      cancelDrag(); setOpen(false); setPosition(null); closeSearch(); closeSettings(false); setQuery(''); setChannel('');
+      // 文档监听器只在打开时安装，不能在这里写回打开时捕获的旧档位。
+      if (previewRef.current !== null) cancelDraft();
       if (restore && triggerRef.current) triggerRef.current.focus({ preventScroll: true });
     }
-    function showSearch() {
+    function showSearch(expanded = false) {
       searchEpoch.current++;
+      setWide(expanded); setNotice('');
+      if (expanded) {
+        if (!searchOpenRef.current) { setChannel(''); setQuery(''); }
+        setJump({ id: searchOpenRef.current ? channel : '' });
+      } else setJump(null);
       closeSettings(false); cancelDrag(); searchOpenRef.current = true; setSearchOpen(true); setReplacement(null);
     }
     function showSettings() {
-      closeSearch(false); cancelDrag(); settingsOpenRef.current = true; setSettingsOpen(true);
+      closeSearch(); cancelDrag(); settingsOpenRef.current = true; setSettingsOpen(true);
     }
     // 父级以 sessionId 为 key 重挂载；异步完成后不可更新已卸载会话或重开浮层。
     useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     useLayoutEffect(() => {
       // 宿主切换模型或档位后同帧丢弃旧草稿，避免旧滑块闪现或跨模型提交。
-      editing.current = false; previewRef.current = effortIndex; setPreview(effortIndex);
+      cancelDraft();
     }, [effortIndex, current && current.provider, current && current.model, levelSignature]);
     useLayoutEffect(() => {
       if (!open) return undefined;
@@ -439,10 +1504,7 @@ function createView(React, createPortal) {
       const layout = () => {
         frame = null;
         const anchor = triggerRef.current.getBoundingClientRect();
-        const next = { ...panelLayout({ width: win.innerWidth, height: win.innerHeight }, anchor),
-          above: anchor.top >= Math.min(360, win.innerHeight * 0.55),
-          viewportHeight: win.innerHeight, anchorTop: anchor.top, anchorBottom: anchor.bottom };
-        primaryTopRef.current = null;
+        const next = panelLayout({ width: win.innerWidth, height: win.innerHeight }, anchor);
         setPosition((previous) => sameLayout(previous, next) ? previous : next);
       };
       const schedule = (event) => {
@@ -457,7 +1519,7 @@ function createView(React, createPortal) {
       const escape = (event) => {
         if (event.key !== 'Escape' || !containsEvent(event, roots())) return;
         event.preventDefault(); event.stopPropagation();
-        if (dragRef.current) cancelDrag(); else if (searchOpenRef.current) closeSearch(true); else if (settingsOpenRef.current) closeSettings(true); else closePanel(true);
+        if (dragRef.current) cancelDrag(); else if (searchOpenRef.current) closeSearch(); else if (settingsOpenRef.current) closeSettings(true); else closePanel(true);
       };
       doc.addEventListener('pointerdown', outside, true);
       doc.addEventListener('keydown', escape, true);
@@ -471,35 +1533,21 @@ function createView(React, createPortal) {
         if (frame !== null) win.cancelAnimationFrame(frame);
       };
     }, [open]);
-    useLayoutEffect(() => {
-      if (!open) { setPrimaryHeight(null); primaryTopRef.current = null; return; }
-      if (!position || !panelRef.current) return;
-      const panel = panelRef.current, win = panel.ownerDocument.defaultView;
-      const measure = () => {
-        const height = panel.getBoundingClientRect().height;
-        // 内容增长可展开，但保留初次 top，除非会越过窗口底部，避免每点星标都重新锚定。
-        if (primaryTopRef.current === null) primaryTopRef.current = primaryGeometry(position, height).top;
-        setPrimaryHeight(previous => previous === height ? previous : height);
-      };
-      measure();
-      const observer = new win.ResizeObserver(measure);
-      observer.observe(panel);
-      return () => observer.disconnect();
-    }, [open, position]);
-    const primary = primaryGeometry(position, primaryHeight, primaryTopRef.current);
-    const panelReady = !!position && primaryHeight !== null;
+    const primary = primaryGeometry(position);
+    const panelReady = !!position;
     const replaceFirst = useRef(null), replaceTrigger = useRef(null), previousSide = useRef('');
     useEffect(() => {
-      // 等首次测量解除隐藏再交接焦点；普通内容增高不能再次抢走当前控件焦点。
+      // 等入口定位完成再交接焦点；普通内容增高不能再次抢走当前控件焦点。
       if (!open || !panelReady) { previousSide.current = ''; return; }
-      const side = searchOpen ? 'search' : settingsOpen ? 'settings' : '';
-      if (side === 'search') inputRef.current?.focus({ preventScroll: true });
+      const side = wide ? 'wide' : searchOpen ? 'search' : settingsOpen ? 'settings' : '';
+      if (searchOpen) inputRef.current?.focus({ preventScroll: true });
       else if (side === 'settings') settingsRef.current?.focus({ preventScroll: true });
+      else if (previousSide.current === 'wide') expandRef.current?.focus({ preventScroll: true });
       else if (previousSide.current === 'search') searchButtonRef.current?.focus({ preventScroll: true });
       else if (previousSide.current === 'settings') settingsButtonRef.current?.focus({ preventScroll: true });
       else panelRef.current?.focus({ preventScroll: true });
       previousSide.current = side;
-    }, [open, searchOpen, settingsOpen, panelReady]);
+    }, [open, searchOpen, settingsOpen, panelReady, wide]);
     useEffect(() => { if (replacement) replaceFirst.current?.focus({ preventScroll: true }); }, [replacement]);
     function leaveReplacement() {
       setReplacement(null);
@@ -508,45 +1556,48 @@ function createView(React, createPortal) {
 
     async function run(action, success) {
       if (remoteBlocked(latest.current.locked, latest.current.pending, inFlight.current)) return;
-      inFlight.current = true; setBusy(true); setLocalError('');
+      inFlight.current = true; setBusy(true); setLocalError(false);
       try {
         const ok = await action();
         if (mounted.current) {
           if (ok === true) { if (success) success(); }
-          else setLocalError(translate('operationFailed'));
+          else setLocalError(true);
         }
         return ok === true;
       } catch (_) {
-        if (mounted.current) setLocalError(translate('operationFailed'));
+        if (mounted.current) setLocalError(true);
         return false;
       } finally {
         inFlight.current = false;
         if (mounted.current) setBusy(false);
       }
     }
-    function select(model, fromSearch) {
+    function select(model) {
       const requestEpoch = searchEpoch.current;
       run(() => onSelect(model), () => {
-        // 只关闭发起选择的那一次搜索；等待期间关闭重开不应被旧完成回调打断。
-        if (fromSearch && shouldCloseSearch(requestEpoch, searchEpoch.current, openRef.current, searchOpenRef.current)) closeSearch(true);
+        if (wide && requestEpoch === searchEpoch.current) setNotice(model.name);
       });
     }
+    const saveDepth = React.useCallback(function saveDepth(model, levelId) {
+      // 偏好写入是同步本地操作，不触发全局 busy，也不改变当前会话。
+      latest.current.onModelEffort(model, levelId);
+    }, []);
     const removedFavoriteFocus = useRef(null);
     useLayoutEffect(() => {
       const active = removedFavoriteFocus.current;
       if (!active) return;
       removedFavoriteFocus.current = null;
-      // 只修复被取消收藏卸载的主层行，右侧星标及失败操作不抢焦点。
-      if (!active.isConnected) searchButtonRef.current?.focus({ preventScroll: true });
+      // 只在星标变化导致焦点所在行卸载时恢复，普通搜索结果不抢焦点。
+      if (!active.isConnected) (wide ? inputRef : searchButtonRef).current?.focus({ preventScroll: true });
     }, [favs]);
     function star(model, replacePair, origin) {
       // 收藏是本地设置，不与模型/团队远端 pending 或会话锁互锁。
-      setLocalError('');
+      setLocalError(false);
       if (!favoritePairs.some((f) => same(f, model)) && favoritePairs.length >= maxFavorites && !replacePair) {
         replaceTrigger.current = panelRef.current?.ownerDocument.activeElement;
         setReplacement(model); return;
       }
-      if (origin && !origin.nested && favoritePairs.some((f) => same(f, model))) {
+      if (origin && (!origin.nested || (wide && channel === null))) {
         const active = origin.row?.ownerDocument.activeElement;
         if (active && origin.row.contains(active)) removedFavoriteFocus.current = active;
       }
@@ -555,38 +1606,35 @@ function createView(React, createPortal) {
         if (result === false) removedFavoriteFocus.current = null;
         if (replacement && result !== false) leaveReplacement();
       }
-      catch (_) { removedFavoriteFocus.current = null; setLocalError(translate('operationFailed')); }
+      catch (_) { removedFavoriteFocus.current = null; setLocalError(true); }
     }
     function setDraft(value) {
       if (disabled) return;
-      editing.current = true;
-      previewRef.current = Number(value); setPreview(Number(value));
+      previewRef.current = value; setPreview(value);
     }
     function cancelDraft() {
-      editing.current = false; previewRef.current = effortIndex; setPreview(effortIndex);
+      previewRef.current = null; setPreview(null);
     }
     function commitDraft() {
-      if (!editing.current) return;
       const index = previewRef.current;
-      editing.current = false;
-      if (!validEffort || disabled || index === effortIndex) { cancelDraft(); return; }
-      run(() => onEffort(index)).then((ok) => {
-        if (mounted.current && !ok) {
-          previewRef.current = latest.current.effortIndex; setPreview(latest.current.effortIndex);
-        }
+      if (index === null) return;
+      previewRef.current = null;
+      if (!validEffort || disabled || levels[index]?.disabled || (index === effortIndex && !props.effortInherited)) { cancelDraft(); return; }
+      run(() => onEffort(index)).then(() => {
+        if (mounted.current) setPreview(null);
       });
     }
     function trapTab(event) {
       if (!openRef.current || event.key !== 'Tab') return;
       const scope = searchOpenRef.current ? searchRef.current : settingsOpenRef.current ? settingsRef.current : panelRef.current;
       if (!scope) return;
-      const nodes = tabStops(Array.from(scope.querySelectorAll(focusable)).filter((el) => el.getClientRects().length));
+      const nodes = tabStops(Array.from(scope.querySelectorAll(focusable)).filter((el) => el.getClientRects().length && !el.closest('[aria-hidden="true"]')));
       if (!nodes.length) { event.preventDefault(); scope.focus({ preventScroll: true }); return; }
       const first = nodes[0], last = nodes[nodes.length - 1], active = scope.ownerDocument.activeElement;
       if (event.shiftKey && (active === first || !nodes.includes(active))) { event.preventDefault(); last.focus({ preventScroll: true }); }
       else if (!event.shiftKey && (active === last || !nodes.includes(active))) { event.preventDefault(); first.focus({ preventScroll: true }); }
     }
-    function row(model, nested) {
+    function row(model, nested, extra = false) {
       const starred = favoritePairs.some((f) => same(f, model));
       const selected = current && current.provider === model.provider && current.model === model.id;
       return h('div', { className: 'dsh-qmp-row' + (selected ? ' is-current' : '') +
@@ -602,51 +1650,72 @@ function createView(React, createPortal) {
             ...[5, 10, 15].flatMap(y => [4, 10].map(x => h('circle', { key: x + '-' + y, cx: x, cy: y, r: 1.3 }))))) : null,
         h('button', { type: 'button', className: 'dsh-qmp-model', disabled: !!model.missing,
           'aria-disabled': disabled || !!model.missing,
-          'aria-pressed': !!selected, onClick: () => { if (!disabled && !model.missing) select(model, nested); }, title: model.provider + ' / ' + model.id },
+          'aria-pressed': !!selected, onClick: () => { if (!disabled && !model.missing) select(model); }, title: model.provider + ' / ' + model.id },
         h('span', { className: 'dsh-qmp-model-name' }, model.name || model.id),
         h('span', { className: 'dsh-qmp-provider' }, providerLabel(model),
           model.missing ? ' · ' + translate('unavailable') : ''),
         selected ? h('span', { className: 'dsh-qmp-check', 'aria-hidden': true }, '✓') : null),
-        h('button', { type: 'button', className: 'dsh-qmp-star',
+        wide && nested && !extra ? h(ModelEffort, { model, store: props.effortStore, getState: props.getModelEffort, save: saveDepth, t }) : null,
+        extra && model.missing ? null : h('button', { type: 'button', className: 'dsh-qmp-star',
           'aria-label': translate(starred ? 'unstar' : 'star') + ': ' + (model.name || model.id),
           'aria-pressed': starred, title: translate(starred ? 'unstar' : 'star'),
-          onClick: (event) => star(model, undefined, { nested, row: event.currentTarget.parentElement }) },
+          onClick: (event) => {
+            if (extra && favoritePairs.length >= maxFavorites && !searchOpen) showSearch();
+            star(model, undefined, { nested: nested && !extra, row: event.currentTarget.parentElement });
+          } },
           h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', 'aria-hidden': true, focusable: false,
             fill: starred ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinejoin: 'round' },
             h('path', { d: 'm12 2.8 2.8 5.75 6.35.93-4.59 4.47 1.08 6.31L12 17.28l-5.64 2.98 1.08-6.31-4.59-4.47 6.35-.93Z' }))));
     }
-    const failure = error || localError;
+    const failure = error || (localError && translate('operationFailed'));
+    function channelSection(g) {
+      const name = g.name === g.id ? g.id : g.name + ' · ' + g.id;
+      const heading = h(React.Fragment, null,
+        h('span', { className: 'dsh-qmp-channel-badge', 'aria-hidden': true }, 'API'),
+        h('span', { className: 'dsh-qmp-channel-name' }, h('strong', { title: g.name }, g.name),
+          g.name !== g.id ? h('span', { title: g.id }, g.id) : null));
+      const rows = g.models.map(m => row(m, true));
+      return wide ? h(ChannelSection, { key: g.id, name, heading, forceOpen: !!normalizedQuery, jump, provider: g.id, t }, rows) :
+        h('section', { className: 'dsh-qmp-channel', key: g.id, 'aria-label': name },
+          h('header', { className: 'dsh-qmp-channel-heading' }, heading), rows);
+    }
     function errorNotice() {
       // 错误只出现在当前操作的那一层。正常时不生成隐藏的重试按钮，也不占用面板底部。
       return !failure ? null : h('div', { className: 'dsh-qmp-error', role: 'alert' },
         h('span', { title: failure }, failure), h('button', { type: 'button', className: 'dsh-qmp-text-button',
-          disabled: busy || pending, onClick: () => { setLocalError(''); reload(); } }, translate('reload')));
+          disabled: busy || pending, onClick: () => { setLocalError(false); reload(); } }, translate('reload')));
     }
     function overlay(node) {
       // 使用宿主可选 portal 避免被输入区 overflow 裁切，不引入另一份 React。
-      return createPortal && rootRef.current ? createPortal(h('div', { ...isolation, className: 'dsh-qmp dsh-qmp-portal' }, node), rootRef.current.ownerDocument.body) : node;
+      return createPortal && rootRef.current ? createPortal(h('div', { ...isolation, lang:t('host.lang'), className: 'dsh-qmp dsh-qmp-portal' }, node), rootRef.current.ownerDocument.body) : node;
     }
     // 焦点变化不等于离开浮层：宿主刷新/禁用控件也会 blur。只由外部指针、
     // Escape 和明确关闭按钮关闭；保留键盘 Tab trap 与 range 自身的 blur 提交。
-    return h('div', { ...isolation, className: 'dsh-qmp', ref: rootRef, onKeyDown: trapTab },
+    return h('div', { ...isolation, lang:t('host.lang'), className: 'dsh-qmp', ref: rootRef, onKeyDown: trapTab },
       h('button', { type: 'button', className: 'dsh-qmp-trigger', ref: triggerRef,
-        'aria-haspopup': 'dialog', 'aria-expanded': open, 'aria-controls': open ? panelId : undefined,
+        'aria-haspopup': 'dialog', 'aria-expanded': open, 'aria-controls': open ? (wide ? searchId : panelId) : undefined,
         title: trigger.text, 'aria-label': translate('title') + ': ' + trigger.text, onClick: () => {
           if (open) closePanel(true); else {
             openRef.current = true; setOpen(true);
             if (onOpen) onOpen();
           }
-        } }, h('span', { className: 'dsh-qmp-trigger-label' }, trigger.model),
+        } }, trigger.channel ? h('span', { className: 'dsh-qmp-trigger-channel' }, trigger.channel) : null,
+        h('span', { className: 'dsh-qmp-trigger-label' }, (trigger.channel ? '· ' : '') + trigger.model),
         trigger.effort ? h('span', { className: 'dsh-qmp-trigger-effort' }, '· ' + trigger.effort) : null,
         h('span', { className: 'dsh-qmp-trigger-chevron', 'aria-hidden': true }, open ? '▴' : '▾')),
       open ? overlay(h('section', { ...isolation, id: panelId, ref: panelRef,
-        style: position ? { position: 'fixed', width: position.width, left: position.left, ...primary,
-          visibility: primaryHeight === null ? 'hidden' : undefined } : { visibility: 'hidden' }, className: 'dsh-qmp-panel',
-        role: 'dialog', 'aria-label': translate('title'), tabIndex: -1, 'aria-busy': !!(busy || pending || loading) },
-        h('div', { className: 'dsh-qmp-primary' },
+        style: wide ? { display: 'contents' } : position ? { position: 'fixed', width: position.width, left: position.left, ...primary }
+          : { visibility: 'hidden' }, className: 'dsh-qmp-panel',
+        role: wide ? 'presentation' : 'dialog', 'aria-label': wide ? undefined : translate('title'), tabIndex: wide ? undefined : -1,
+        'aria-busy': wide ? undefined : !!(busy || pending || loading) },
+        h('div', { className: 'dsh-qmp-primary',
+          style: wide || (position?.side === 'inside' && (searchOpen || settingsOpen)) ? { display: 'none' } : undefined },
           h('header', { className: 'dsh-qmp-header' }, h('strong', null, translate('title')),
             h('span', { className: 'dsh-qmp-status' + (!locked && !loading && (busy || pending) ? ' is-saving' : ''), role: 'status' },
               locked ? translate('locked') : loading ? translate('loading') : (busy || pending) ? translate('saving') : ''),
+            h('button', { type: 'button', className: 'dsh-qmp-icon', ref: expandRef, title: translate('expand'),
+              'aria-label': translate('expand'), 'aria-haspopup': 'dialog', onClick: () => showSearch(true) },
+              icon('M4 10V4h6M14 4h6v6M20 14v6h-6M10 20H4v-6')),
             settingsNode ? h('button', { type: 'button', className: 'dsh-qmp-icon', ref: settingsButtonRef,
               'aria-label': t('host.settings'), title: t('host.settings'), 'aria-expanded': settingsOpen,
               'aria-controls': settingsOpen ? settingsId : undefined,
@@ -661,46 +1730,50 @@ function createView(React, createPortal) {
             h('span', { className: 'dsh-qmp-count' }, favoritePairs.length + '/' + maxFavorites),
             h('button', { type: 'button', className: 'dsh-qmp-text-button', ref: searchButtonRef,
               'aria-expanded': searchOpen, 'aria-controls': searchOpen ? searchId : undefined,
-              onClick: () => searchOpen ? closeSearch(true) : showSearch() }, translate('allModels') + ' ›')),
+              onClick: () => searchOpen ? closeSearch() : showSearch() }, translate('allModels') + ' ›')),
           h('span', { id: uid + '-sort-help', className: 'dsh-qmp-sr-only' }, translate('reorderHint')),
-          h('span', { className: 'dsh-qmp-sr-only', role: 'status' }, orderNotice),
+          h('span', { className: 'dsh-qmp-sr-only', role: 'status' }, orderNotice && translate('orderSaved') + ': ' + orderNotice),
           h('div', { className: 'dsh-qmp-favorites' }, favoriteModels.length ? favoriteModels.map((m) => row(m, false)) :
             h('p', { className: 'dsh-qmp-hint' }, translate('emptyFavorites'))),
           h('section', { className: 'dsh-qmp-effort', 'aria-labelledby': effortId },
+            currentExtra ? h('section', { className: 'dsh-qmp-current', 'aria-label': translate('current') },
+              h('div', { className: 'dsh-qmp-section-heading' }, translate('current')), row(currentExtra, true, true)) : null,
             h('div', { className: 'dsh-qmp-section-heading' }, h('label', { id: effortId, htmlFor: effortId + '-range' }, translate('effort')),
-              h('output', { htmlFor: effortId + '-range', className: 'dsh-qmp-effort-value' }, validEffort ? levels[safePreview].label : translate('noEffort'))),
-            validEffort ? h(React.Fragment, null,
-              h('input', { id: effortId + '-range', className: 'dsh-qmp-range', type: 'range', min: 0,
-                max: levels.length - 1, step: 1, value: safePreview, disabled: levels.length < 2, 'aria-disabled': disabled || levels.length < 2,
-                'aria-valuetext': levels[safePreview].label, onChange: (e) => setDraft(e.target.value),
-                onPointerDown: (e) => { if (e.currentTarget.setPointerCapture) e.currentTarget.setPointerCapture(e.pointerId); },
-                onPointerUp: commitDraft, onPointerCancel: cancelDraft, onBlur: commitDraft,
-                onKeyUp: (e) => { if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(e.key)) commitDraft(); } }),
-              h('div', { className: 'dsh-qmp-range-labels', 'aria-hidden': true }, levels.map((level, index) =>
-                h('span', { key: level.id, className: index === safePreview ? 'is-active' : '' }, level.label)))) : null),
+              h(Five.Value, { levels, index:safePreview, name:translate('effort'), disabled:disabled || !validEffort,
+                menuIndex:preview === null ? props.effortMenuIndex : safePreview,
+                title:[effortLabel, inherited && props.inheritedFrom, props.effortSource].filter(Boolean).join('\n'),
+                label:effortLabel, change:i=>{ setDraft(i); commitDraft(); } })),
+            validEffort ? h(Five, { id: effortId + '-range', name: translate('effort'), levels, index: safePreview,
+              inherited, stopped:/^(off|none|disabled)$/i.test(levels[safePreview]?.id),
+              disabled, retainedLabel: props.retainedLabel, preview: setDraft, commit: commitDraft, cancel: cancelDraft, t }) : null),
           teamNode ? h('div', { className: 'dsh-qmp-team' }, teamNode) : null),
         settingsOpen && settingsNode ? h('section', { ...isolation, id: settingsId, ref: settingsRef, tabIndex: -1,
-          style: position ? { position: 'fixed', top: primary.top,
-            maxHeight: Math.max(1, position.viewportHeight - primary.top - 8),
-            left: position.side === 'right' ? position.left + position.width + 8 : position.left,
-            width: position.width } : { visibility: 'hidden' },
+          style: settingsGeometry(position),
           className: 'dsh-qmp-settings-panel', role: 'dialog', 'aria-label': t('host.settings') },
           h('header', { className: 'dsh-qmp-header' }, h('strong', null, t('host.settings')),
             h('button', { type: 'button', className: 'dsh-qmp-icon', 'aria-label': translate('back'), onClick: () => closeSettings(true) }, '×')),
           settingsNode) : null,
         searchOpen ? h('section', { ...isolation, id: searchId, ref: searchRef, tabIndex: -1,
-          style: position ? { position: 'fixed', top: position.top, height: position.height, maxHeight: position.height,
+          style: wide ? undefined : position ? { position: 'fixed', top: position.top, height: position.height, maxHeight: position.height,
             left: position.side === 'right' ? position.left + position.width + 8 : position.left,
             width: position.width } : { visibility: 'hidden' },
-          className: 'dsh-qmp-search dsh-qmp-search-' + (position?.side || 'inside'), role: 'dialog', 'aria-label': translate('allModels') },
+          className: 'dsh-qmp-search ' + (wide ? 'dsh-qmp-wide' : 'dsh-qmp-search-' + (position?.side || 'inside')), role: 'dialog', 'aria-label': translate('allModels') },
           h('header', { className: 'dsh-qmp-header' }, h('strong', null, translate('allModels')),
-            h('button', { type: 'button', className: 'dsh-qmp-icon', 'aria-label': translate('back'), onClick: () => closeSearch(true) }, '×')),
+            wide ? h('span', { className: 'dsh-qmp-count' }, translate('channel') + ' ' + groups.length + ' · ' + translate('models') + ' ' + filtered.length) : null,
+            wide ? h('button', { type: 'button', className: 'dsh-qmp-icon', title: translate('compact'), 'aria-label': translate('compact'),
+              onClick: () => { if (channel === null) setChannel(''); showSearch(false); } }, icon('M10 4v6H4M20 10h-6V4M14 20v-6h6M4 14h6v6')) : null,
+            h('button', { type: 'button', className: 'dsh-qmp-icon', 'aria-label': translate('back'), onClick: closeSearch }, '×')),
+          h(wide ? WideBody : React.Fragment, wide ? { channels, readQuota: props.readQuota, channel, onChannel: navigateChannel, favoriteCount: favoritePairs.length,
+            t, summary: trigger.text, notice: locked ? translate('locked') : loading ? translate('loading') : busy || pending ? translate('saving') : notice && translate('selected') + ': ' + notice } : null,
           h('div', { className: 'dsh-qmp-query-wrap' }, h('input', { ref: inputRef, type: 'search', className: 'dsh-qmp-query', value: query,
-            placeholder: translate('search'), 'aria-label': translate('search'), onChange: (e) => setQuery(e.target.value) })),
-          h('label', { className: 'dsh-qmp-channel-filter' }, h('span', null, translate('channel')),
+            placeholder: translate('search'), 'aria-label': translate('search'), onChange: (e) => {
+              if (wide && channel !== null) { setJump(null); setChannel(''); }
+              setQuery(e.target.value);
+            } })),
+          !wide && h('label', { className: 'dsh-qmp-channel-filter' }, h('span', null, translate('channel')),
             h('select', { value: channel, onChange: e => setChannel(e.target.value), 'aria-label': translate('channel') },
               h('option', { value: '' }, translate('allChannels') + ' (' + channels.length + ')'),
-              channels.map(g => h('option', { key: g.id, value: g.id }, g.name + (g.name !== g.id ? ' · ' + g.id : '') + ' (' + g.models.length + ')')))),
+              channels.map(g => h('option', { key: g.id, value: g.id }, g.name + (g.name !== g.id ? ' · ' + g.id : ''))))),
           errorNotice(),
           replacement ? h('div', { className: 'dsh-qmp-replace', role: 'group', 'aria-label': translate('replaceFavorite') },
             h('p', null, translate('replaceFavorite') + ': ' + (replacement.name || replacement.id)),
@@ -709,32 +1782,87 @@ function createView(React, createPortal) {
               onClick: () => star(replacement, { provider: m.provider, id: m.id }) }, translate('replace') + ' ' + (m.name || m.id) + ' · ' +
                 providerLabel(m))),
             h('button', { type: 'button', className: 'dsh-qmp-text-button', onClick: leaveReplacement }, translate('cancel'))) : null,
-          h('div', { className: 'dsh-qmp-results' }, groups.length ? groups.map(g => h('section', { className: 'dsh-qmp-channel', key: g.id, 'aria-label': g.name + ' · ' + g.id },
-              h('header', { className: 'dsh-qmp-channel-heading' },
-                h('span', { className: 'dsh-qmp-channel-badge', 'aria-hidden': true }, 'API'),
-                h('div', { className: 'dsh-qmp-channel-name' }, h('strong', { title: g.name }, g.name),
-                  g.name !== g.id ? h('span', { title: g.id }, g.id) : null),
-                h('span', { className: 'dsh-qmp-channel-count', title: translate('modelCount') }, g.models.length)),
-              g.models.map(m => row(m, true)))) : h('p', { className: 'dsh-qmp-hint' }, translate('noModels')))) : null)) : null);
+          wide && h('div', { className: 'dsh-qmp-columns', 'aria-hidden': true },
+            ['models','thinking','effortPreference','stars'].map(key => h('span', { key }, translate(key)))),
+          h('div', { className: 'dsh-qmp-results', ref: resultsRef, onScroll: wide ? followChannel : undefined }, groups.length ? groups.map(channelSection) :
+            h('p', { className: 'dsh-qmp-hint' }, translate(loading ? 'loading' :
+              wide && channel === null && !favoritePairs.length && !normalizedQuery ? 'emptyFavorites' : 'noModels'))))) : null)) : null);
   };
 }
 
-module.exports = { triggerSummary, providerLabel, shouldCloseSearch, groupChannels, favoriteDrop, createView, horizontalLayout, panelLayout, primaryGeometry, sameLayout, containsEvent, stopComposerEvent, remoteBlocked, tabStops };
+module.exports = { triggerSummary, providerLabel, unstarredCurrent, visibleChannel, groupChannels, favoriteDrop, createView, horizontalLayout, panelLayout, primaryGeometry, settingsGeometry, sameLayout, containsEvent, stopComposerEvent, remoteBlocked, tabStops };
 
 return module.exports;})();
+    const createView = (react, portal) => view.createView(react, portal, {...expanded, ...sidebar, Five});
     const { createPlugin } = (function(){const module={exports:{}};
 'use strict';
 
 const NS = 'quick-model-panel';
+const LANGUAGE_KEY = 'dsh-quick-model-panel.language.v1';
+function panelLanguage(storage) {
+  const key = LANGUAGE_KEY, choices = ['zh','en'];
+  const listeners = new Set();
+  let current = null;
+  function update(value) {
+    const next = choices.includes(value) ? value : null;
+    if (next === current) return;
+    current = next;
+    for (const fn of listeners) fn();
+  }
+  try { update(storage.getItem(key)); } catch { /* 未选语言时沿用宿主语言。 */ }
+  return {
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    snapshot: () => current, update,
+    set(value) {
+      if (!choices.includes(value)) return false;
+      update(value);
+      try { storage.setItem(key, value); return true; } catch { return false; }
+    },
+  };
+}
 const SEAT = 'conversation.input.model';
 const same = (selection, model) => !!selection && !!model && selection.provider === model.provider && selection.model === model.id;
+
+async function readEfforts(signal, request = fetch, sessionId) {
+  const response = await request('/api/quick-model-panel/efforts', {method:'POST', body:sessionId, redirect:'error', signal});
+  if (!response.ok) throw new Error('effort catalog unavailable');
+  const {order, inherited} = await response.json();
+  return {order:Array.isArray(order) ? order : [], inherited:inherited === true};
+}
+
+function defaultName(t, level) {
+  if (!level?.id) return t('host.default');
+  return t('host.defaultNamed').replace('{level}', () => level.label);
+}
+
 
 // 未声明默认档时，“提供方默认”表示省略参数，不等同于最低档。
 function effortState(model, selection, resolveEffort, defaultLabel) {
   const { levels: real, fallback, effective } = resolveEffort(model, selection?.reasoningEffort);
   if (!real.length) return { levels: [], index: -1, effective: undefined };
   const levels = fallback === undefined ? [{ id: null, label: defaultLabel }, ...real] : real;
+  // 目录移除历史档位后只保留其显示值，不把默认档误标成当前档，也不让旧值重新提交。
+  const saved = selection?.reasoningEffort;
+  if (typeof saved === 'string' && saved.trim() && saved !== effective)
+    return { levels, index: -1, effective, retained: { id: saved, label: saved } };
   return { levels, index: levels.findIndex(e => e.id === (effective ?? null)), effective };
+}
+
+function sessionDepth(model, selection, resolveEffort, t, inherited) {
+  const state = effortState(model, selection, resolveEffort, t('host.default'));
+  const retainedLabel = state.retained?.id ?? (!state.levels.length ? selection?.reasoningEffort : undefined);
+  const levels = state.levels.slice();
+  let index = state.index;
+  if (levels.length && levels[0].id !== null) {
+    levels.unshift({id:null,label:t('host.default')});
+    if (index >= 0) index++;
+  }
+  const automatic = levels.length > 0 && !retainedLabel && (inherited || !selection?.reasoningEffort);
+  if (levels.length) levels[0] = {id:null, label:defaultName(t, levels.find(x => x.id === model.depth?.fallback))};
+  // 继承的显式值单独占位，否则再次选择同一档不会触发原生 change。
+  return { levels, index, retainedLabel, menuIndex:!selection?.reasoningEffort ? 0 : automatic ? -1 : index,
+    inherited:automatic, defaultLabel:automatic ? defaultName(t,levels[index]) : undefined,
+    notice:!levels.length && model?.depth ? t(model.depth.notice) : undefined };
 }
 
 // 同一页面的 storage 事件不会回发给写入者，因此同时通知本窗口的订阅方。
@@ -753,6 +1881,30 @@ function sharedFavorites(storage, createFavorites) {
     move: (source, target, edge) => mutate('move', source, target, edge), refresh };
 }
 
+// 模型偏好与收藏一样在同页立即通知；按 provider+模型 ID 区分，跨窗口由 storage 事件刷新。
+function sharedModelEfforts(storage, createModelEfforts) {
+  const efforts = createModelEfforts(storage), listeners = new Set();
+  let cached = efforts.read();
+  const publish = next => {
+    if (next.length === cached.length && next.every((entry, i) => entry.provider === cached[i].provider &&
+      entry.id === cached[i].id && entry.levelId === cached[i].levelId)) return;
+    cached = next; for (const notify of listeners) notify();
+  };
+  const refresh = () => publish(efforts.read());
+  const mutate = (key, ...args) => { const result = efforts[key](...args); if (result.ok) publish(result.efforts); return result; };
+  return {
+    getSnapshot: () => cached,
+    subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); },
+    get: model => {
+      if (!model || typeof model.provider !== 'string' || typeof model.id !== 'string') return undefined;
+      return cached.find(entry => entry.provider === model.provider && entry.id === model.id)?.levelId;
+    },
+    set: (model, levelId) => mutate('set', model, levelId),
+    reset: model => mutate('reset', model),
+    refresh,
+  };
+}
+
 // 历史投影尚不完整时不执行关闭，已有请求的会话则必须先由用户确认。
 function teamDecision(mode, history, to, confirmed) {
   if (typeof mode?.enabled !== 'boolean' || history?.lastUsed === undefined || typeof to !== 'boolean') return 'blocked';
@@ -760,11 +1912,26 @@ function teamDecision(mode, history, to, confirmed) {
   return !to && history.lastUsed !== null && !confirmed ? 'confirm' : 'write';
 }
 
-function createPlugin(React, createPortal, { createView, normalizeModels, resolveEffort, selectionFor, effortOptions, createFavorites, MAX_FAVORITES, FAVORITES_KEY }, dictionaries, css) {
+// 宽面板只配置偏好，不接收模型选择接口，也不依赖当前会话是否正在生成。
+function saveModelEffort(store, model, levelId, resolveEffort) {
+  if (levelId === undefined) return store.reset(model).ok;
+  const { levels, fallback } = resolveEffort(model);
+  if (!levels.length || (levelId === null ? fallback !== undefined : !levels.some(level => !level.disabled && level.id === levelId))) return false;
+  return store.set(model, levelId).ok;
+}
+
+function currentEffortSelection(selected, level, now) {
+  // 目录可能先于组件收到深度更新。只要还是同一渠道、同一模型，就提交这次明确点选的档位。
+  if (!level || level.disabled || !same(now, selected)) return null;
+  return { provider: now.provider, model: now.model, ...(level.id === null ? {} : { reasoningEffort: level.id }) };
+}
+
+function createPlugin(React, createPortal, { createView, normalizeModels, checkedModel, resolveEffort, preferredEffort, selectionForModelEffort, effortOptions, createFavorites, createModelEfforts, modelEffortState, MAX_FAVORITES, FAVORITES_KEY, MODEL_EFFORTS_KEY, createQuotaReader, Five }, dictionaries, css) {
   const h = React.createElement, { useId, useState, useRef, useEffect, useMemo, useSyncExternalStore } = React;
   const View = createView(React, createPortal);
-  function SettingsControl({ form, options, t }) {
+  function SettingsControl({ form, models, t, language }) {
     const id = useId();
+    const [languageError, setLanguageError] = useState(false);
     const [saving, setSaving] = useState(false), [failed, setFailed] = useState(false);
     const active = useRef(false), draftRef = useRef(0), editing = useRef(false), returnFocus = useRef(null);
     // 保存中会暂时禁用输入；先把焦点交给可聚焦的设置层，避免浏览器把它丢到页面 body。
@@ -784,9 +1951,9 @@ function createPlugin(React, createPortal, { createView, normalizeModels, resolv
     const enabled = status === 'ready' && writable;
     const savedEffort = value?.defaultEffort ?? '';
     // 复用当前深度的 range 与刻度样式，但这里提交的是未来会话的配置，不改当前会话。
-    const inheritLabel = t('host.inherit');
-    const levels = useMemo(() => [{ id: '', label: inheritLabel },
-      ...(savedEffort && !options.some(level => level.id === savedEffort) ? [{ id: savedEffort, label: savedEffort }] : []), ...options], [options, savedEffort, inheritLabel]);
+    const inheritLabel = t('host.followDSH');
+    const levels = useMemo(() => [{ id: '', label: inheritLabel }, ...effortOptions(models, savedEffort)],
+      [models, savedEffort, inheritLabel]);
     const savedIndex = Math.max(0, levels.findIndex(level => level.id === savedEffort));
     const [preview, setPreview] = useState(savedIndex);
     useEffect(() => { editing.current = false; draftRef.current = savedIndex; setPreview(savedIndex); }, [savedIndex, levels]);
@@ -796,7 +1963,7 @@ function createPlugin(React, createPortal, { createView, normalizeModels, resolv
       active.current = true;
       const input = typeof document !== 'undefined' ? document.activeElement : null;
       const scope = input?.closest?.('.dsh-qmp-settings-panel');
-      if (scope && (input?.type === 'radio' || input?.type === 'range')) {
+      if (scope && (input?.type === 'radio' || input?.type === 'range' || input?.type === 'select-one')) {
         returnFocus.current = { scope, input };
         scope.focus({ preventScroll: true });
       }
@@ -809,11 +1976,20 @@ function createPlugin(React, createPortal, { createView, normalizeModels, resolv
       if (!editing.current) return;
       editing.current = false;
       const next = levels[draftRef.current];
-      if (!enabled || active.current || !next || next.id === savedEffort) { setPreview(savedIndex); return; }
+      if (!enabled || active.current || !next || next.disabled || next.id === savedEffort) { setPreview(savedIndex); return; }
       // 只让表单权威快照驱动成功态；目录变化时旧异步回调不能用旧索引重绘刻度。
       void save('defaultEffort', next.id).then(ok => { if (!ok && !editing.current) setPreview(savedIndex); });
     }
     return h('div', { className: 'dsh-qmp-settings-fields' },
+      h('section', { className: 'dsh-qmp-settings-section' },
+        h('div', { className: 'dsh-qmp-language' },
+          h('h3', { id: id + '-language' }, t('host.language')),
+          h('div', { role: 'radiogroup', 'aria-labelledby': id + '-language' },
+            [['zh', '中文'], ['en', 'English']].map(([code, label]) =>
+              h('label', { key: code, lang: code },
+                h('input', { type:'radio', name:id + '-language', value:code, checked:t('host.lang') === code,
+                  onChange: () => setLanguageError(!language.set(code)) }), h('span', null, label))))),
+        languageError ? h('p', { className:'dsh-qmp-settings-feedback', role:'alert' }, t('host.languageError')) : null),
       h('section', { className: 'dsh-qmp-settings-section' },
         h('h3', { id: id + '-team' }, t('host.settingsTeam')),
         h('div', { className: 'dsh-qmp-radio-group', role: 'radiogroup', 'aria-labelledby': id + '-team' },
@@ -825,18 +2001,19 @@ function createPlugin(React, createPortal, { createView, normalizeModels, resolv
       h('section', { className: 'dsh-qmp-settings-section' },
         h('div', { className: 'dsh-qmp-section-heading' },
           h('label', { id: id + '-effort', htmlFor: id + '-range' }, t('host.settingsEffort')),
-          h('output', { className: 'dsh-qmp-effort-value', htmlFor: id + '-range' }, levels[index].label)),
-        h('input', { id: id + '-range', className: 'dsh-qmp-range', type: 'range', min: 0, max: levels.length - 1,
-          step: 1, value: index, disabled: !enabled || saving || levels.length < 2,
-          'aria-valuetext': levels[index].label, onChange: e => {
-            if (active.current) return;
-            editing.current = true; draftRef.current = Number(e.target.value); setPreview(draftRef.current);
-          }, onPointerDown: e => e.currentTarget.setPointerCapture?.(e.pointerId),
-          onPointerUp: commit, onPointerCancel: () => { editing.current = false; setPreview(savedIndex); },
-          onBlur: commit, onKeyUp: e => { if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(e.key)) commit(); } }),
-        h('div', { className: 'dsh-qmp-range-labels', 'aria-hidden': true }, levels.map((level, i) =>
-          h('span', { key: level.id, className: i === index ? 'is-active' : '' }, level.label)))),
-      h('p', { className: 'dsh-qmp-settings-help' }, t('host.settingsHelp')),
+          h('button', { type: 'button', className: 'dsh-qmp-help-icon', 'aria-label': t('host.helpLabel'),
+            'aria-describedby': id + '-help' },
+            h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+              strokeWidth: 1.75, strokeLinecap: 'round', 'aria-hidden': true },
+              h('circle', { cx: 12, cy: 12, r: 9 }), h('path', { d: 'M12 7.5v5.5M12 16.5v.1' }))),
+          h('span', { id: id + '-help', role: 'tooltip', className: 'dsh-qmp-settings-help' }, t('host.settingsHelp')),
+          h(Five.Value, { levels, index, name:t('host.settingsEffort'), label:levels[index].label,
+            disabled:!enabled || saving, change:i=>{ void save('defaultEffort', levels[i].id); } })),
+        h(Five, { id: id + '-range', name: t('host.settingsEffort'), levels, index, t,
+          stopped:levels[index].id === 'off',
+          disabled: !enabled || saving || levels.length < 2,
+          preview: i => { editing.current = true; draftRef.current = i; setPreview(i); }, commit,
+          cancel: () => { editing.current = false; setPreview(savedIndex); } })),
       failed ? h('p', { className: 'dsh-qmp-settings-feedback', role: 'alert' }, t('host.failed')) :
         h('p', { className: 'dsh-qmp-settings-feedback', role: 'status' }, saving ? t('qmp.saving') : status === 'loading' ? t('qmp.loading') : !enabled ? t('host.settingsUnavailable') : ''));
   }
@@ -860,39 +2037,74 @@ function createPlugin(React, createPortal, { createView, normalizeModels, resolv
         h('button', { type: 'button', disabled: locked, 'aria-disabled': locked || pending, onClick: () => { if (!pending) setConfirm(false); } }, t('host.cancel')),
         h('button', { type: 'button', disabled: locked, 'aria-disabled': locked || pending, onClick: () => void act(false, true) }, t('host.confirmTitle'))) : null);
   }
-  function Seat(props) {
+  function Seat({ effortStore, readQuota, ...props }) {
     const child = props.useSession(s => s.subagent !== null);
     const listedChild = props.useSessions(s => s.byId[props.sessionId]?.origin === 'subagent');
-    return child || listedChild || !props.isRoot() ? null : h(Root, { ...props, key: props.sessionId });
+    return child || listedChild || !props.isRoot() ? null : h(Root, { ...props, effortStore, readQuota, key: props.sessionId });
   }
-  function Root({ dir, isRoot, setTeam, favStore, settingsForm, t, useProjection, locked }) {
+  function Root({ dir, sessionId, isRoot, setTeam, favStore, effortStore, settingsForm, readQuota, language, t: hostT, useProjection, locked }) {
+    const preferred = useSyncExternalStore(language.subscribe, language.snapshot);
+    const lang = preferred || (hostT('host.lang') === 'en' ? 'en' : 'zh');
+    const t = useMemo(() => key => dictionaries[lang][key] ?? key, [lang]);
     const connection = useMemo(() => ({ subscribe: fn => dir.store.subscribe(fn), snapshot: () => dir.store.getSnapshot() }), [dir]);
     const state = useSyncExternalStore(connection.subscribe, connection.snapshot);
     const mode = useProjection('agentTeam'), history = useProjection('modelSelection');
     const favs = useSyncExternalStore(favStore.subscribe, favStore.getSnapshot);
+    const settingsWatch = useMemo(() => ({ subscribe: fn => settingsForm.subscribe(fn), snapshot: () => {
+      const snapshot = settingsForm.getSnapshot();
+      return snapshot.status === 'ready' ? snapshot.value?.defaultEffort : undefined;
+    } }), [settingsForm]);
+    const globalEffort = useSyncExternalStore(settingsWatch.subscribe, settingsWatch.snapshot);
     const [pending, setPending] = useState(false), [error, setError] = useState('');
     const gate = useRef(false), alive = useRef(false), opened = useRef(false), initialized = useRef(false);
     const current = state.current;
-    const models = useMemo(() => normalizeModels(state.groups), [state.groups]);
+    const [order, setOrder] = useState([]);
+    const [startupChoice, setStartupChoice] = useState(null);
+    useEffect(() => {
+      const control = new AbortController();
+      readEfforts(control.signal, fetch, sessionId).then(result => {
+        if (control.signal.aborted) return;
+        setOrder(old => old.length === result.order.length && old.every((id,i)=>id===result.order[i]) ? old : result.order);
+        setStartupChoice(result.inherited ? history?.next : null);
+      }).catch(() => { if (!control.signal.aborted) setStartupChoice(null); });
+      return () => control.abort();
+    }, [sessionId, history?.next]);
+    const models = useMemo(() => normalizeModels(state.groups).map(m => checkedModel(m, order)), [state.groups, order]);
     const selected = useMemo(() => models.find(m => same(current, m)), [models, current?.model, current?.provider]);
     const defaultLabel = t('host.default');
-    const effort = useMemo(() => effortState(selected, current, resolveEffort, defaultLabel), [selected, current?.reasoningEffort, defaultLabel]);
+    const inheritedSelection = useRef(null);
+    const fromCommon = current != null && (inheritedSelection.current === current ||
+      (startupChoice != null && startupChoice === history?.next &&
+        startupChoice.provider === current.provider && startupChoice.model === current.model && startupChoice.reasoningEffort === current.reasoningEffort));
+    const inherited = history?.next === null || fromCommon;
+    const effort = useMemo(() => sessionDepth(selected,current,resolveEffort,t,inherited),
+      [selected, current?.reasoningEffort, t, inherited]);
+    const getModelEffort = React.useCallback((model, local) => {
+      const raw = modelEffortState(model, { local, global: globalEffort, defaultLabel });
+      const { source } = preferredEffort(model,local,globalEffort);
+      const manual = source === 'model' && local !== null;
+      const reset = local === undefined ? raw : modelEffortState(model, {global:globalEffort, defaultLabel});
+      return { ...raw, inherited: !manual, defaultLabel:defaultName(t,reset.levels[reset.index]),
+        currentLabel:manual ? undefined : defaultName(t,raw.levels[raw.index]),
+        source: t(manual ? 'host.individual' : source === 'global' ? 'host.followCommon' : 'host.followDSH') + '\n' + t(model.depth.source),
+        notice:t(model.depth.notice) };
+    }, [globalEffort, defaultLabel, t]);
     // 短暂写入不是会话被锁。将两者合并会让整个浮层反复变灰、显示锁定提示，还会吞掉本地星标点击。
     const remotePending = state.pending != null || pending;
     const latest = useRef(null);
     latest.current = { locked, mode, history };
     function reload() {
       if (!isRoot()) return;
-      setError(''); void dir.load().catch(() => { if (alive.current) setError(t('qmp.operationFailed')); });
+      setError(''); void dir.load().catch(() => { if (alive.current) setError('qmp.operationFailed'); });
     }
     useEffect(() => { alive.current = true; reload(); return () => { alive.current = false; }; }, [dir]);
     function initialize(selection) {
       if (!opened.current || initialized.current || !selection) return;
       const result = favStore.seed({ provider: selection.provider, id: selection.model });
-      if (result.ok) initialized.current = true; else setError(t('host.storage'));
+      if (result.ok) initialized.current = true; else setError('host.storage');
     }
     function onOpen() {
-      opened.current = true; favStore.refresh(); initialize(dir.store.getSnapshot().current);
+      opened.current = true; favStore.refresh(); effortStore.refresh(); initialize(dir.store.getSnapshot().current);
     }
     // 只有首次展开早于目录加载时才需补初始化；平常切模型不再触碰星标存储。
     useEffect(() => { initialize(current); }, [current?.provider, current?.model]);
@@ -904,26 +2116,46 @@ function createPlugin(React, createPortal, { createView, normalizeModels, resolv
         const res = await action();
         if (!res?.ok) throw new Error('operation failed');
         return true;
-      } catch { if (alive.current) setError(t('qmp.operationFailed')); return false; }
+      } catch { if (alive.current) setError('qmp.operationFailed'); return false; }
       finally { gate.current = false; if (alive.current) setPending(false); }
     }
     function onSelect(model) {
-      const now = dir.store.getSnapshot(), catalog = now.groups === state.groups ? models : normalizeModels(now.groups);
-      const exact = catalog.find(m => m.provider === model.provider && m.id === model.id);
+      const now = dir.store.getSnapshot();
+      if (now.groups !== state.groups) return false;
+      const exact = models.find(m => m.provider === model.provider && m.id === model.id);
       if (!exact) return false;
       if (same(now.current, exact)) return true;
-      // 官方切模型不继承旧档；仅在用户明确设置了跨模型默认档时尝试匹配目标模型。
-      const preferred = settingsForm.getSnapshot().status === 'ready' ? settingsForm.getSnapshot().value?.defaultEffort : undefined;
-      return write(() => dir.select(selectionFor(exact, preferred)));
+      // 单模型本地设置优先；否则沿用跨模型默认，目标不支持时回退到目标模型自己的默认档。
+      const local = effortStore.get(exact);
+      const global = settingsWatch.snapshot();
+      const next = selectionForModelEffort(exact, local, global);
+      const fromGlobal = preferredEffort(exact,local,global).source === 'global';
+      return write(async () => {
+        const result = await dir.select(next);
+        if (result?.ok) inheritedSelection.current = fromGlobal ? dir.store.getSnapshot().current : null;
+        return result;
+      });
     }
     function onEffort(index) {
-      const level = effort.levels[index], now = dir.store.getSnapshot();
-      if (!level || !same(now.current, selected) || now.groups !== state.groups || now.current.reasoningEffort !== current.reasoningEffort) return false;
-      return write(() => dir.select({ provider: current.provider, model: current.model, ...(level.id === null ? {} : { reasoningEffort: level.id }) }));
+      const now = dir.store.getSnapshot();
+      if (now.groups !== state.groups) return false;
+      const next = currentEffortSelection(selected, effort.levels[index], now.current);
+      if (!next) return false;
+      return write(async () => {
+        const result = await dir.select(next);
+        if (result?.ok) inheritedSelection.current = null;
+        return result;
+      });
+    }
+    function onModelEffort(model, levelId) {
+      if (!alive.current || !isRoot() || !models.includes(model) || dir.store.getSnapshot().groups !== state.groups) return;
+      const ok = saveModelEffort(effortStore, model, levelId, resolveEffort);
+      if (!ok) setError('host.effortFailed');
+      else if (error === 'host.effortFailed') setError('');
     }
     function mutateFavorites(action) {
       const res = action();
-      setError(res.ok ? '' : t(res.status === 'storage-error' ? 'host.storage' : 'host.stale'));
+      setError(res.ok ? '' : res.status === 'storage-error' ? 'host.storage' : 'host.stale');
       return res;
     }
     function onStar(model, replace) {
@@ -944,30 +2176,40 @@ function createPlugin(React, createPortal, { createView, normalizeModels, resolv
       locked: !!locked || history?.lastUsed === undefined, pending: remotePending, change: changeTeam }) : null;
     // 提供方错误可能包含私有 URL 或鉴权字段；面板只显示固定文案，不回显异常原文。
     const failures = state.failures?.length ? t('qmp.operationFailed') : '';
-    const options = useMemo(() => effortOptions(models), [models]);
-    const settingsNode = h(SettingsControl, { form: settingsForm, options, t });
+    const settingsNode = h(SettingsControl, { form: settingsForm, models, t, language });
     return h(View, { t, modelName: selected?.name || current?.model, models, current, favs, levels: effort.levels,
-      effortIndex: effort.index, maxFavorites: MAX_FAVORITES, onOpen, onStar, onMove, onSelect, onEffort, teamNode, settingsNode,
-      locked: !!locked, pending: remotePending, error: error || (state.error ? t('host.failed') : '') || failures, reload, loading: state.status === 'loading' });
+      effortDefault:effort.defaultLabel, effortInherited:effort.inherited, effortNotice:effort.notice, effortMenuIndex:effort.menuIndex,
+      effortSource:selected ? t(selected.depth.source) : '',
+      inheritedFrom:effort.inherited ? t(fromCommon ? 'host.followCommon' : 'host.followDSH') : '',
+      effortIndex: effort.index, retainedLabel: effort.retainedLabel, effortStore, getModelEffort, onModelEffort, readQuota, maxFavorites: MAX_FAVORITES, onOpen, onStar, onMove, onSelect, onEffort, teamNode, settingsNode,
+      locked: !!locked, pending: remotePending, error: error ? t(error) : state.error ? t('host.failed') : failures, reload, loading: state.status === 'loading' });
   }
   return { inject: ['slots', 'locale', 'sessions', 'modelDirectories', 'configForms', 'remote', 'remote.agentTeams'], apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, dictionaries), 'quick-model-panel: locale');
-    const favStore = sharedFavorites({ getItem: k => window.localStorage.getItem(k), setItem: (k,v) => window.localStorage.setItem(k,v) }, createFavorites);
+    const readQuota = createQuotaReader?.(ctx);
+    const storage = { getItem: k => window.localStorage.getItem(k), setItem: (k,v) => window.localStorage.setItem(k,v) };
+    const favStore = sharedFavorites(storage, createFavorites);
+    const language = panelLanguage(storage);
+    const effortStore = sharedModelEfforts(storage, createModelEfforts);
     const form = ctx.configForms.get(NS);
     const settingsForm = { subscribe: fn => form.subscribe(fn), getSnapshot: () => form.getSnapshot(), set: (field, value) => form.set(field, value) };
     ctx.effect(() => {
-      const listener = e => { if (e.key === FAVORITES_KEY || e.key === null) favStore.refresh(); };
+      const listener = e => {
+        if (e.key === LANGUAGE_KEY || e.key === null) language.update(e.newValue);
+        if (e.key === FAVORITES_KEY || e.key === null) favStore.refresh();
+        if (e.key === MODEL_EFFORTS_KEY || e.key === null) effortStore.refresh();
+      };
       window.addEventListener('storage', listener); return () => window.removeEventListener('storage', listener);
     }, 'quick-model-panel: browser favorites');
     function StyledSeat(props) { return h(React.Fragment, null, h('style', null, css), h(Seat, props)); }
     ctx.slots.inject(SEAT, () => ctx.slots.register({ name: SEAT, locale: NS, priority: -100,
       inject: sid => ({ dir: ctx.modelDirectories.directoryFor(sid), isRoot: () => ctx.sessions.subagentAddress(sid) === undefined,
-        setTeam: enabled => ctx.remote.agentTeams.setEnabled(sid, enabled), favStore, settingsForm }) }, StyledSeat));
+        setTeam: enabled => ctx.remote.agentTeams.setEnabled(sid, enabled), favStore, effortStore, settingsForm, readQuota, language }) }, StyledSeat));
   } };
 }
-module.exports = { createPlugin, effortState, sharedFavorites, teamDecision };
+module.exports = { createPlugin, effortState, sessionDepth, defaultName, readEfforts, sharedFavorites, sharedModelEfforts, saveModelEffort, currentEffortSelection, teamDecision, panelLanguage, LANGUAGE_KEY };
 
 return module.exports;})();
-    return createPlugin(React, createPortal, {...logic, createView}, {"zh":{"qmp.title":"模型快捷面板","qmp.chooseModel":"选择模型","qmp.close":"关闭面板","qmp.back":"返回快捷面板","qmp.favorites":"星标模型","qmp.allModels":"全部模型","qmp.emptyFavorites":"尚无星标模型。在全部模型中点击 ☆ 添加，最多 7 个。","qmp.star":"添加星标","qmp.unstar":"取消星标","qmp.unavailable":"当前不可用","qmp.search":"搜索模型或 API 渠道","qmp.noModels":"未找到模型","qmp.replaceFavorite":"星标已满，选择要替换的模型","qmp.replace":"替换","qmp.cancel":"取消","qmp.effort":"思考深度","qmp.noEffort":"该模型无可调档位","qmp.locked":"当前不可修改模型设置","qmp.saving":"正在保存…","qmp.loading":"正在加载模型…","qmp.operationFailed":"操作未成功，请重试或重新加载。","qmp.reload":"重新加载","qmp.channel":"API 渠道","qmp.allChannels":"全部渠道","qmp.modelCount":"该渠道下匹配的模型数","qmp.reorder":"调整收藏顺序","qmp.reorderHint":"拖动调整顺序；也可聚焦手柄，用上下方向键移动，Home / End 置顶或置底。","qmp.orderSaved":"收藏顺序已保存","host.team":"智能体团队协作","host.on":"开启","host.off":"关闭","host.cancel":"保持开启","host.confirmTitle":"关闭团队协作","host.confirmBody":"当前会话已经使用过模型。关闭团队协作后，已有的任务和子智能体会保留。确定关闭吗？","host.storage":"星标没有保存：当前浏览器的本地存储不可用。","host.stale":"星标列表已变化，请重新选择。","host.failed":"设置未保存，请重试。","host.default":"默认","host.settings":"设置","host.inherit":"跟随系统","host.settingsTeam":"新会话默认团队协作","host.settingsEffort":"默认思考深度","host.settingsHelp":"已开始的会话不回改；模型不支持所选深度时用模型默认。切回跟随系统不会清除之前空白草稿中已写入的默认值。","host.settingsUnavailable":"当前 DSH 配置不接受设置写入。"},"en":{"qmp.title":"Quick model panel","qmp.chooseModel":"Choose model","qmp.close":"Close panel","qmp.back":"Back to quick panel","qmp.favorites":"Starred models","qmp.allModels":"All models","qmp.emptyFavorites":"No starred models yet. Use ☆ in All models to add up to 7.","qmp.star":"Star model","qmp.unstar":"Unstar model","qmp.unavailable":"Unavailable","qmp.search":"Search models or API channels","qmp.noModels":"No models found","qmp.replaceFavorite":"Seven stars already — choose a model to replace","qmp.replace":"Replace","qmp.cancel":"Cancel","qmp.effort":"Reasoning effort","qmp.noEffort":"No adjustable effort for this model","qmp.locked":"Model settings cannot be changed right now","qmp.saving":"Saving…","qmp.loading":"Loading models…","qmp.operationFailed":"The operation failed. Try again or reload.","qmp.reload":"Reload","qmp.channel":"API channel","qmp.allChannels":"All channels","qmp.modelCount":"Matching models in this channel","qmp.reorder":"Reorder favorite","qmp.reorderHint":"Drag to reorder, or focus this handle and use Up/Down. Home/End moves to the start/end.","qmp.orderSaved":"Favorite order saved","host.team":"Agent team collaboration","host.on":"On","host.off":"Off","host.cancel":"Keep enabled","host.confirmTitle":"Turn off team collaboration","host.confirmBody":"This session has already used a model. Existing tasks and subagents will be kept. Turn off team collaboration?","host.storage":"Stars were not saved: local browser storage is unavailable.","host.stale":"Stars have changed. Choose again.","host.failed":"Settings were not saved. Please retry.","host.default":"Default","host.settings":"Settings","host.inherit":"Follow system","host.settingsTeam":"New session agent teams","host.settingsEffort":"Default reasoning effort","host.settingsHelp":"Started sessions stay unchanged. Unsupported efforts fall back to the model default. Follow system cannot erase defaults already saved to a blank draft.","host.settingsUnavailable":"This DSH profile does not accept settings writes."}}, "/* 浮层使用宿主中性实体表面，避免半透明菜单叠加后串色；几何定位由 view 统一计算。 */\n.dsh-qmp {\n  --qmp-bg: var(--dsw-alias-bg-layer-2, Canvas);\n  --qmp-surface: var(--dsw-alias-bg-module-platform, Canvas);\n  --qmp-fg: var(--dsw-alias-label-primary, CanvasText);\n  --qmp-muted: var(--dsw-alias-label-secondary, GrayText);\n  --qmp-border: var(--dsw-alias-border-l2, ButtonBorder);\n  --qmp-accent: var(--dsw-alias-state-business-primary, Highlight);\n  --qmp-hover: color-mix(in srgb, var(--qmp-fg) 5%, var(--qmp-bg));\n  --qmp-selected: color-mix(in srgb, var(--qmp-accent) 9%, var(--qmp-bg));\n  position: relative;\n  display: inline-flex;\n  min-width: 0;\n  max-width: 100%;\n  color: var(--qmp-fg);\n  font-family: var(--dsw-font-family, system-ui, sans-serif);\n  font-size: 13px;\n  line-height: 1.45;\n  text-align: start;\n  -webkit-font-smoothing: antialiased;\n}\n.dsh-qmp *, .dsh-qmp *::before, .dsh-qmp *::after { box-sizing: border-box; }\n/* 显式清除 UA 按钮与 search 外观，不把 reset 泄漏到宿主组件。 */\n.dsh-qmp button, .dsh-qmp input {\n  appearance: none;\n  -webkit-appearance: none;\n  font: inherit;\n  letter-spacing: inherit;\n  color: inherit;\n  margin: 0;\n}\n.dsh-qmp button {\n  border: 0;\n  background: transparent;\n  padding: 0;\n  text-align: inherit;\n  cursor: pointer;\n  -webkit-tap-highlight-color: transparent;\n  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;\n}\n.dsh-qmp button:disabled, .dsh-qmp input:disabled { opacity: .45; cursor: not-allowed; }\n.dsh-qmp button:focus-visible, .dsh-qmp input:focus-visible, .dsh-qmp [tabindex]:focus-visible {\n  outline: 2px solid var(--dsw-focus-ring-color, var(--qmp-accent));\n  outline-offset: 2px;\n}\n.dsh-qmp .dsh-qmp-trigger {\n  display: inline-flex;\n  align-items: center;\n  gap: 7px;\n  max-width: 100%;\n  min-height: 30px;\n  padding: 5px 9px;\n  border-radius: 7px;\n  color: var(--qmp-muted);\n}\n.dsh-qmp .dsh-qmp-trigger:hover, .dsh-qmp .dsh-qmp-trigger[aria-expanded=\"true\"] { background: var(--qmp-hover); color: var(--qmp-fg); }\n/* 模型名优先省略，为当前档位留出独立空间；极长档位也不能挤出输入框。 */\n.dsh-qmp-trigger-label { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-trigger-effort { flex: 0 0 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-trigger-chevron { flex: 0 0 auto; font-size: 11px; color: var(--qmp-muted); }\n/* Portal 不制造覆盖整页的透明命中层；真正的浮层自己参与命中。 */\n.dsh-qmp-portal { position: static; }\n.dsh-qmp-panel, .dsh-qmp-search, .dsh-qmp-settings-panel {\n  margin: 0;\n  padding: 0;\n  inset: auto;\n  min-width: 0;\n  border: 0;\n  border-radius: 13px;\n  color: var(--qmp-fg);\n  background: var(--qmp-bg);\n  box-shadow: var(--dsw-elevation-panel, 0 0 0 1px var(--qmp-border));\n  z-index: 1101;\n  outline: none;\n  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-thumb-l2, var(--qmp-border));\n  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-thumb-hover-l2, var(--qmp-muted));\n}\n.dsh-qmp-panel { display: flex; flex-direction: column; }\n/* 按内容展开；只在实际窗口装不下时收缩收藏列表，深度和团队入口不跟着滚走。 */\n.dsh-qmp-primary { display: flex; flex-direction: column; flex: 1 1 auto; width: 100%; min-width: 0; min-height: 0; max-height: inherit; padding: 14px 10px 10px; overflow-y: auto; overscroll-behavior: contain; border-radius: inherit; }\n.dsh-qmp-primary > * { flex-shrink: 0; }\n.dsh-qmp-primary > .dsh-qmp-favorites { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px; }\n.dsh-qmp-header, .dsh-qmp-section-heading { display: flex; gap: 7px; align-items: center; }\n.dsh-qmp-header { justify-content: space-between; min-height: 28px; padding: 0 4px; margin-bottom: 13px; }\n.dsh-qmp-header strong { font-size: 14px; line-height: 21px; font-weight: 600; letter-spacing: -.15px; }\n.dsh-qmp .dsh-qmp-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: 0 0 28px; border-radius: 6px; font-size: 20px; line-height: 1; font-weight: 400; color: var(--qmp-muted); }\n.dsh-qmp .dsh-qmp-icon:hover { background: var(--qmp-hover); color: var(--qmp-fg); }\n.dsh-qmp-section-heading { min-height: 26px; margin: 0 4px 7px; color: var(--qmp-muted); font-size: 12px; line-height: 16px; font-weight: 500; }\n.dsh-qmp-count { color: var(--qmp-muted); font-size: 11px; font-variant-numeric: tabular-nums; opacity: .85; }\n.dsh-qmp .dsh-qmp-text-button { padding: 5px 7px; border-radius: 5px; font-size: 12px; line-height: 16px; color: var(--qmp-muted); }\n.dsh-qmp .dsh-qmp-text-button:hover, .dsh-qmp .dsh-qmp-text-button[aria-expanded=\"true\"] { color: var(--qmp-accent); background: var(--qmp-selected); }\n.dsh-qmp-section-heading > .dsh-qmp-text-button { margin-inline-start: auto; }\n.dsh-qmp-row { display: flex; align-items: stretch; gap: 2px; min-height: 54px; margin: 2px 0; border: 0; border-radius: 8px; }\n.dsh-qmp-row:hover { background: var(--qmp-hover); }\n.dsh-qmp-row.is-current, .dsh-qmp-row.is-current:hover { background: var(--qmp-selected); }\n.dsh-qmp .dsh-qmp-model { display: grid; grid-template-columns: minmax(0, 1fr) 18px; grid-template-rows: 20px 16px; align-content: center; column-gap: 8px; text-align: start; flex: 1 1 auto; min-width: 0; padding: 8px 9px; border-radius: 7px; }\n.dsh-qmp-model-name { grid-column: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: -.12px; }\n.dsh-qmp-provider { grid-column: 1; color: var(--qmp-muted); font-size: 12px; line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-check { display: flex; align-items: center; justify-content: center; grid-column: 2; grid-row: 1 / 3; align-self: center; color: var(--qmp-accent); font-size: 13px; font-weight: 600; }\n/* 收藏只改变图形实心/空心，不挪动行或改变当前模型的选中底色。按钮保留完整热区。 */\n.dsh-qmp .dsh-qmp-star { align-self: center; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 36px; width: 36px; height: 36px; margin-inline-end: 4px; border-radius: 7px; font-family: system-ui, sans-serif; font-size: 18px; line-height: 1; color: var(--qmp-muted); }\n.dsh-qmp .dsh-qmp-star:hover { background: color-mix(in srgb, var(--qmp-fg) 8%, transparent); color: var(--qmp-fg); }\n.dsh-qmp .dsh-qmp-star[aria-pressed=\"true\"] { color: var(--qmp-accent); }\n.dsh-qmp-effort, .dsh-qmp-team { margin-top: 13px; padding-top: 12px; border-top: 1px solid var(--qmp-border); }\n.dsh-qmp-effort-value { margin-inline-start: auto; color: var(--qmp-fg); font-size: 12px; font-weight: 500; text-align: end; }\n.dsh-qmp .dsh-qmp-range { display: block; width: calc(100% - 16px); height: 22px; margin: 2px 8px; padding: 0; border: 0; border-radius: 0; background: transparent; cursor: pointer; accent-color: var(--qmp-accent); }\n.dsh-qmp-range::-webkit-slider-runnable-track { height: 3px; border-radius: 99px; corner-shape: round; background: color-mix(in srgb, var(--qmp-fg) 14%, var(--qmp-bg)); }\n.dsh-qmp-range::-webkit-slider-thumb { appearance: none; -webkit-appearance: none; width: 13px; height: 13px; margin-top: -5px; border: 2px solid var(--qmp-bg); border-radius: 50%; corner-shape: round; background: var(--qmp-accent); box-shadow: 0 0 0 1px var(--qmp-accent); }\n.dsh-qmp-range::-moz-range-track { height: 3px; border-radius: 99px; background: color-mix(in srgb, var(--qmp-fg) 14%, var(--qmp-bg)); }\n.dsh-qmp-range::-moz-range-thumb { width: 10px; height: 10px; border: 2px solid var(--qmp-bg); border-radius: 50%; background: var(--qmp-accent); box-shadow: 0 0 0 1px var(--qmp-accent); }\n/* 两端各半格，内部整格：标签中心对应 range 的等距停靠点；端点向内排字避免溢出。 */\n.dsh-qmp-range-labels { display: flex; gap: 0; margin: 3px 14px 0; color: var(--qmp-muted); font-size: 11px; line-height: 16px; }\n.dsh-qmp-range-labels span { flex: 1; min-width: 0; text-align: center; overflow-wrap: anywhere; }\n.dsh-qmp-range-labels span:first-child { flex: .5; text-align: start; }\n.dsh-qmp-range-labels span:last-child { flex: .5; text-align: end; }\n.dsh-qmp-range-labels span:only-child { flex: 1; text-align: center; }\n.dsh-qmp-range-labels .is-active { color: var(--qmp-accent); font-weight: 600; }\n.dsh-qmp .dsh-qmp-team-toggle { display: flex; width: 100%; min-height: 36px; gap: 12px; align-items: center; justify-content: space-between; padding: 4px 6px; border-radius: 7px; }\n.dsh-qmp .dsh-qmp-team-toggle:hover:not(:disabled) { background: var(--qmp-hover); }\n.dsh-qmp-team-label { font-size: 12px; font-weight: 500; }\n.dsh-qmp-switch-track { position: relative; display: block; flex: 0 0 30px; width: 30px; height: 18px; padding: 3px; border-radius: 99px; corner-shape: round; background: color-mix(in srgb, var(--qmp-fg) 24%, var(--qmp-bg)); transition: background-color 120ms ease; }\n.dsh-qmp-switch-thumb { display: block; width: 12px; height: 12px; border-radius: 50%; corner-shape: round; background: var(--dsw-alias-switch-thumb, Canvas); box-shadow: var(--dsw-shadow-lv1, none); }\n.dsh-qmp-team-toggle[aria-checked=\"true\"] .dsh-qmp-switch-track { background: var(--qmp-accent); }\n.dsh-qmp-team-toggle[aria-checked=\"true\"] .dsh-qmp-switch-thumb { margin-inline-start: 12px; background: var(--dsw-alias-label-on-color, Canvas); }\n.dsh-qmp-team-confirm { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; padding: 9px; border-radius: 7px; background: var(--qmp-surface); }\n.dsh-qmp-team-confirm p { width: 100%; margin: 0 0 3px; color: var(--qmp-muted); font-size: 12px; }\n.dsh-qmp-team-confirm button { padding: 5px 8px; border-radius: 5px; background: var(--qmp-bg); font-size: 12px; }\n.dsh-qmp-team-confirm button:hover { box-shadow: 0 0 0 1px var(--qmp-border); }\n/* 设置和全部模型同为右侧 Portal；主面板完全不承载设置内容，避免高度伸缩。 */\n.dsh-qmp-settings-panel { display: flex; flex-direction: column; padding: 14px 10px 10px; overflow-y: auto; overscroll-behavior: contain; }\n.dsh-qmp-settings-fields { display: grid; gap: 18px; padding: 2px 4px 4px; }\n.dsh-qmp-settings-section { min-width: 0; }\n.dsh-qmp-settings-section + .dsh-qmp-settings-section { border-top: 1px solid var(--qmp-border); padding-top: 14px; }\n.dsh-qmp-settings-section h3 { margin: 0 0 8px; color: var(--qmp-muted); font-size: 12px; font-weight: 500; }\n.dsh-qmp-radio-group { display: grid; gap: 3px; }\n.dsh-qmp-radio-option { display: flex; align-items: center; gap: 9px; min-height: 37px; padding: 5px 8px; border-radius: 7px; cursor: pointer; font-size: 13px; }\n.dsh-qmp-radio-option:hover { background: var(--qmp-hover); }\n.dsh-qmp-radio-option:has(input:checked) { background: var(--qmp-selected); color: var(--qmp-accent); }\n.dsh-qmp .dsh-qmp-radio-option input[type=\"radio\"] { appearance: auto; -webkit-appearance: auto; flex: 0 0 auto; width: 16px; height: 16px; accent-color: var(--qmp-accent); cursor: pointer; }\n.dsh-qmp-radio-option:has(input:focus-visible) { outline: 2px solid var(--qmp-accent); outline-offset: -2px; }\n.dsh-qmp-settings-panel .dsh-qmp-section-heading { margin-inline: 0; }\n.dsh-qmp-settings-help, .dsh-qmp-settings-feedback { margin: 0; color: var(--qmp-muted); font-size: 11px; line-height: 16px; }\n.dsh-qmp-settings-feedback:empty { display: none; }\n.dsh-qmp-settings-feedback[role=\"alert\"] { color: var(--qmp-fg); }\n.dsh-qmp-hint { color: var(--qmp-muted); font-size: 12px; line-height: 20px; margin: 10px 7px; }\n.dsh-qmp-status { flex: 1; min-width: 0; text-align: end; color: var(--qmp-muted); font-size: 12px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n/* 很快完成的会话写入无需闪出一帧“正在保存”；长请求仍有可见反馈，不改变标题栏几何。 */\n.dsh-qmp-status.is-saving { animation: dsh-qmp-saving 1ms linear 160ms backwards; }\n@keyframes dsh-qmp-saving { from { opacity: 0; } to { opacity: 1; } }\n.dsh-qmp-error { display: flex; gap: 6px; align-items: center; height: 36px; margin: 5px 4px 0; padding: 5px 7px; border-radius: 6px; background: var(--qmp-surface); font-size: 12px; line-height: 16px; }\n.dsh-qmp-error span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n/* 右列高度/位置是独立视口预算，不继承收藏内容高度，也不做位置动画。 */\n.dsh-qmp-search { display: flex; flex-direction: column; padding: 14px 10px 10px; }\n.dsh-qmp-search .dsh-qmp-header { flex: 0 0 28px; margin-bottom: 10px; }\n.dsh-qmp-query-wrap { position: relative; flex: 0 0 36px; margin: 0 4px; }\n.dsh-qmp-query-wrap::before { content: ''; pointer-events: none; position: absolute; width: 16px; height: 16px; inset-inline-start: 10px; top: 10px; background: var(--qmp-muted); mask: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5'%3E%3Ccircle cx='6.8' cy='6.8' r='4.5'/%3E%3Cpath d='m10.2 10.2 3.5 3.5'/%3E%3C/svg%3E\") center / contain no-repeat; }\n.dsh-qmp .dsh-qmp-query { display: block; width: 100%; height: 36px; padding: 8px 10px 8px 33px; border: 0; border-radius: 7px; color: var(--qmp-fg); background: var(--qmp-surface); font-size: 12px; line-height: 20px; }\n.dsh-qmp-query::placeholder { color: var(--qmp-muted); opacity: 1; }\n.dsh-qmp-query::-webkit-search-decoration { -webkit-appearance: none; }\n.dsh-qmp-query::-webkit-search-cancel-button { cursor: pointer; }\n.dsh-qmp-results { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin-top: 10px; }\n.dsh-qmp-replace { padding: 9px; margin: 10px 4px 0; border-radius: 8px; background: var(--qmp-surface); max-height: 48%; overflow-y: auto; flex-shrink: 0; font-size: 12px; line-height: 17px; }\n.dsh-qmp-replace p { margin: 0 0 6px; font-weight: 500; }\n.dsh-qmp .dsh-qmp-replace-option { display: block; width: 100%; text-align: start; border-radius: 5px; margin: 3px 0; padding: 6px 7px; overflow-wrap: anywhere; }\n.dsh-qmp-replace-option:hover { color: var(--qmp-accent); background: var(--qmp-selected); }\n/* 渠道使用实体底色、强调边与标题层级，滚动时保留所属渠道；不靠微小副标题区分。 */\n.dsh-qmp-channel { margin: 0 2px 14px; border: 1px solid var(--qmp-border); border-radius: 9px; }\n.dsh-qmp-channel:last-child { margin-bottom: 2px; }\n.dsh-qmp-channel-heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 9px; border-inline-start: 3px solid var(--qmp-accent); border-bottom: 1px solid var(--qmp-border); border-radius: 8px 8px 0 0; background: var(--qmp-surface); }\n.dsh-qmp-channel-badge { flex: 0 0 auto; color: var(--qmp-accent); background: var(--qmp-selected); padding: 4px; border-radius: 5px; font-size: 10px; font-weight: 700; }\n.dsh-qmp-channel-name { display: flex; flex: 1; flex-direction: column; min-width: 0; }\n.dsh-qmp-channel-name strong { font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-channel-name > span { color: var(--qmp-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-channel-count { flex: 0 0 auto; min-width: 24px; padding: 2px 5px; border-radius: 5px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--qmp-fg); background: var(--qmp-bg); }\n.dsh-qmp-channel > .dsh-qmp-row { margin: 3px; }\n.dsh-qmp-channel-filter { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; margin: 8px 4px 0; font-size: 12px; color: var(--qmp-muted); }\n.dsh-qmp-channel-filter > span { flex: 0 0 auto; }\n.dsh-qmp-channel-filter select { font: inherit; color: var(--qmp-fg); background: var(--qmp-surface); min-width: 0; flex: 1; height: 30px; border: 1px solid var(--qmp-border); border-radius: 6px; padding: 3px 6px; }\n.dsh-qmp-channel-filter select:focus-visible { outline: 2px solid var(--qmp-accent); outline-offset: 1px; }\n/* 排序手柄与选模型、星标三者热区分离；插入线不占位，不因拖动重排触发误点。 */\n.dsh-qmp .dsh-qmp-drag { flex: 0 0 26px; width: 26px; display: flex; align-items: center; justify-content: center; border-radius: 6px; color: var(--qmp-muted); cursor: grab; touch-action: none; user-select: none; }\n.dsh-qmp .dsh-qmp-drag:hover { background: var(--qmp-hover); color: var(--qmp-fg); }\n.dsh-qmp .is-dragging .dsh-qmp-drag { cursor: grabbing; color: var(--qmp-accent); }\n.dsh-qmp-row.is-dragging { outline: 1px dashed var(--qmp-accent); outline-offset: -1px; }\n.dsh-qmp-row.drop-before { box-shadow: 0 -2px 0 var(--qmp-accent); }\n.dsh-qmp-row.drop-after { box-shadow: 0 2px 0 var(--qmp-accent); }\n.dsh-qmp-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }\n@media (max-width: 420px) {\n  .dsh-qmp-primary, .dsh-qmp-search, .dsh-qmp-settings-panel { padding: 10px 8px 8px; }\n  .dsh-qmp .dsh-qmp-star { flex-basis: 40px; width: 40px; height: 40px; }\n  .dsh-qmp .dsh-qmp-icon { width: 32px; height: 32px; }\n  .dsh-qmp .dsh-qmp-query { font-size: 16px; }\n}\n@media (prefers-reduced-motion: reduce) { .dsh-qmp button, .dsh-qmp-switch-track { transition: none; } .dsh-qmp-status.is-saving { animation: none; } }\n@media (forced-colors: active) {\n  .dsh-qmp-panel, .dsh-qmp-search, .dsh-qmp-settings-panel { outline: 1px solid CanvasText; }\n  .dsh-qmp-row.is-current { outline: 1px solid Highlight; outline-offset: -1px; }\n  .dsh-qmp .dsh-qmp-star[aria-pressed=\"true\"] { color: Highlight; }\n  .dsh-qmp-switch-track { outline: 1px solid ButtonText; }\n  .dsh-qmp-switch-thumb { background: ButtonText; }\n  .dsh-qmp-range::-webkit-slider-runnable-track { background: ButtonText; }\n  .dsh-qmp-range::-webkit-slider-thumb { background: Highlight; border-color: Canvas; }\n}\n");
+    return createPlugin(React, createPortal, {...logic, createView, createQuotaReader, Five}, {"zh":{"qmp.title":"模型快捷面板","qmp.chooseModel":"选择模型","qmp.close":"关闭面板","qmp.back":"返回快捷面板","qmp.favorites":"星标模型","qmp.allModels":"全部模型","qmp.expand":"展开模型管理视图","qmp.compact":"切回紧凑视图","qmp.channels":"渠道","qmp.collapseSidebar":"收起渠道栏","qmp.expandSidebar":"展开渠道栏","qmp.channelsMenu":"渠道菜单","qmp.resizeSidebar":"调整渠道栏宽度","qmp.models":"模型","qmp.stars":"星标","qmp.thinking":"思考","qmp.noToggle":"该模型没有独立的思考开关","qmp.current":"当前","qmp.balance":"余额","qmp.relayBalance":"余额","qmp.relayUsed":"已用","qmp.keyUsed":"此密钥已用","qmp.relayBalanceUnits":"余额（额度单位）","qmp.relayUsedUnits":"已用（额度单位）","qmp.keyUsedUnits":"此密钥已用（额度单位）","qmp.accountMetadata":"客户端版本信息不可用","qmp.accountTransport":"未能连接 DSH 账户服务","qmp.accountDenied":"当前连接无权查询账户余额","qmp.accountFailed":"DSH 获取余额失败，请检查设置中的「账号与余额」","qmp.accountProtocol":"账户余额格式无法识别","qmp.accountService":"DSH 账户接口不可用","qmp.bonus":"赠金余额","qmp.checking":"查询中…","qmp.expired":"已过期，请重新打开宽面板","qmp.failed":"查询失败，请稍后重试","qmp.denied":"请检查 Go 密钥与订阅状态","qmp.unconfigured":"未找到 Go 密钥，请检查设置 → 模型 → opencode-go","qmp.goConfigFailed":"无法读取 DSH 的 Go 渠道配置","qmp.customEndpoint":"自定义地址不使用官方额度接口","qmp.remaining":"剩余","qmp.monthly":"月","qmp.weekly":"周","qmp.rolling":"5 小时","qmp.resets":"重置时间","qmp.reset":"清除单独设置，跟随通用设置","qmp.selected":"已切换模型","qmp.emptyFavorites":"尚无星标模型。在全部模型中点击 ☆ 添加，最多 7 个。","qmp.star":"添加星标","qmp.unstar":"取消星标","qmp.unavailable":"当前不可用","qmp.search":"搜索模型或 API 渠道","qmp.noModels":"未找到模型","qmp.replaceFavorite":"星标已满，选择要替换的模型","qmp.replace":"替换","qmp.cancel":"取消","qmp.effort":"思考深度","qmp.effortPreference":"思考深度（下次切换生效）","qmp.unsupportedDepth":"该档位在当前渠道配置中不可用","qmp.noEffort":"该模型无可调档位","qmp.locked":"当前不可修改模型设置","qmp.saving":"正在保存…","qmp.loading":"正在加载模型…","qmp.operationFailed":"操作未成功，请重试或重新加载。","qmp.reload":"重新加载","qmp.channel":"API 渠道","qmp.allChannels":"全部渠道","qmp.reorder":"调整收藏顺序","qmp.reorderHint":"拖动调整顺序；也可聚焦手柄，用上下方向键移动，Home / End 置顶或置底。","qmp.orderSaved":"收藏顺序已保存","host.effortFailed":"思考深度未保存，请检查本地存储后重试。","host.lang":"zh","host.language":"面板语言","host.languageError":"无法保存语言偏好，当前页面仍可切换。","host.team":"智能体团队协作","host.on":"开启","host.off":"关闭","host.cancel":"保持开启","host.confirmTitle":"关闭团队协作","host.confirmBody":"当前会话已经使用过模型。关闭团队协作后，已有的任务和子智能体会保留。确定关闭吗？","host.storage":"星标没有保存：当前浏览器的本地存储不可用。","host.stale":"星标列表已变化，请重新选择。","host.failed":"设置未保存，请重试。","host.default":"默认","host.followDSH":"跟随 DSH","host.followCommon":"跟随通用设置","host.individual":"单独设置","host.defaultNamed":"默认（{level}）","host.enumCatalog":"DSH 通用刻度，可选档位来自当前渠道","host.dshCatalog":"档位来自当前渠道","host.settings":"设置","host.inherit":"跟随系统","host.settingsTeam":"默认智能体协作","host.settingsEffort":"通用思考偏好","host.helpLabel":"通用思考偏好说明","host.settingsHelp":"用于新会话和面板切换，切换时单模型设置优先。仅应用 DSH 提供的同名档位。不回改已开始的会话或手选。","host.settingsUnavailable":"当前 DSH 配置不接受设置写入。"},"en":{"qmp.title":"Quick model panel","qmp.chooseModel":"Choose model","qmp.close":"Close panel","qmp.back":"Back to quick panel","qmp.favorites":"Starred models","qmp.allModels":"All models","qmp.expand":"Expand model management","qmp.compact":"Switch to compact view","qmp.channels":"Channels","qmp.collapseSidebar":"Collapse channels","qmp.expandSidebar":"Expand channels","qmp.channelsMenu":"Channel menu","qmp.resizeSidebar":"Resize channel sidebar","qmp.models":"Models","qmp.stars":"Star","qmp.thinking":"Thinking","qmp.noToggle":"No separate thinking switch for this model","qmp.current":"Current","qmp.balance":"Balance","qmp.relayBalance":"Balance","qmp.relayUsed":"Used","qmp.keyUsed":"Key used","qmp.relayBalanceUnits":"Account remaining (units)","qmp.relayUsedUnits":"Account used (units)","qmp.keyUsedUnits":"Key used (units)","qmp.accountMetadata":"Client version unavailable","qmp.accountTransport":"Cannot reach the DSH account service","qmp.accountDenied":"Account balance access denied","qmp.accountFailed":"DSH could not load the balance. Check Account in Settings.","qmp.accountProtocol":"Unexpected balance format","qmp.accountService":"DSH account API unavailable","qmp.bonus":"Bonus balance","qmp.checking":"Checking…","qmp.expired":"Expired — reopen the expanded panel","qmp.failed":"Query failed. Try again later.","qmp.denied":"Check your Go key and subscription","qmp.unconfigured":"Check the Go key in Settings → Models → opencode-go","qmp.goConfigFailed":"Cannot read the Go provider settings","qmp.customEndpoint":"Custom endpoints cannot use the official usage API","qmp.remaining":"Remaining","qmp.monthly":"Month","qmp.weekly":"Week","qmp.rolling":"5 hours","qmp.resets":"Resets at","qmp.reset":"Clear override and follow the general preference","qmp.selected":"Selected model","qmp.emptyFavorites":"No starred models yet. Use ☆ in All models to add up to 7.","qmp.star":"Star model","qmp.unstar":"Unstar model","qmp.unavailable":"Unavailable","qmp.search":"Search models or API channels","qmp.noModels":"No models found","qmp.replaceFavorite":"Seven stars already — choose a model to replace","qmp.replace":"Replace","qmp.cancel":"Cancel","qmp.effort":"Reasoning effort","qmp.effortPreference":"Effort on next model switch","qmp.unsupportedDepth":"This level is unavailable for this route","qmp.noEffort":"No adjustable effort for this model","qmp.locked":"Model settings cannot be changed right now","qmp.saving":"Saving…","qmp.loading":"Loading models…","qmp.operationFailed":"The operation failed. Try again or reload.","qmp.reload":"Reload","qmp.channel":"API channel","qmp.allChannels":"All channels","qmp.reorder":"Reorder favorite","qmp.reorderHint":"Drag to reorder, or focus this handle and use Up/Down. Home/End moves to the start/end.","qmp.orderSaved":"Favorite order saved","host.effortFailed":"Reasoning effort was not saved. Check browser storage and try again.","host.lang":"en","host.language":"Panel language","host.languageError":"Language changed for this page only. Browser storage is unavailable.","host.team":"Agent team collaboration","host.on":"On","host.off":"Off","host.cancel":"Keep enabled","host.confirmTitle":"Turn off team collaboration","host.confirmBody":"This session has already used a model. Existing tasks and subagents will be kept. Turn off team collaboration?","host.storage":"Stars were not saved: local browser storage is unavailable.","host.stale":"Stars have changed. Choose again.","host.failed":"Settings were not saved. Please retry.","host.default":"Default","host.followDSH":"Follow DSH","host.followCommon":"Follow general preference","host.individual":"Model override","host.defaultNamed":"Default ({level})","host.enumCatalog":"DSH scale, available levels from this provider","host.dshCatalog":"Provider levels","host.settings":"Settings","host.inherit":"Follow system","host.settingsTeam":"Default agent collaboration","host.settingsEffort":"General reasoning preference","host.helpLabel":"About general reasoning preferences","host.settingsHelp":"For new sessions and switches. Per-model settings take priority when switching. Only matching DSH levels apply. Started sessions and manual choices stay unchanged.","host.settingsUnavailable":"This DSH profile does not accept settings writes."}}, "/* 浮层使用宿主中性实体表面，避免半透明菜单叠加后串色；几何定位由 view 统一计算。 */\n.dsh-qmp {\n  --qmp-bg: var(--dsw-alias-bg-layer-2, Canvas);\n  --qmp-surface: var(--dsw-alias-bg-module-platform, Canvas);\n  --qmp-fg: var(--dsw-alias-label-primary, CanvasText);\n  --qmp-muted: var(--dsw-alias-label-secondary, GrayText);\n  --qmp-border: var(--dsw-alias-border-l2, ButtonBorder);\n  --qmp-accent: var(--dsw-alias-state-business-primary, Highlight);\n  --qmp-hover: color-mix(in srgb, var(--qmp-fg) 5%, var(--qmp-bg));\n  --qmp-selected: color-mix(in srgb, var(--qmp-accent) 9%, var(--qmp-bg));\n  position: relative;\n  display: inline-flex;\n  min-width: 0;\n  max-width: 100%;\n  color: var(--qmp-fg);\n  font-family: var(--dsw-font-family, system-ui, sans-serif);\n  font-size: 13px;\n  line-height: 1.45;\n  text-align: start;\n  -webkit-font-smoothing: antialiased;\n}\n.dsh-qmp *, .dsh-qmp *::before, .dsh-qmp *::after { box-sizing: border-box; }\n/* 显式清除 UA 按钮与 search 外观，不把 reset 泄漏到宿主组件。 */\n.dsh-qmp button, .dsh-qmp input {\n  appearance: none;\n  -webkit-appearance: none;\n  font: inherit;\n  letter-spacing: inherit;\n  color: inherit;\n  margin: 0;\n}\n.dsh-qmp button {\n  border: 0;\n  background: transparent;\n  padding: 0;\n  text-align: inherit;\n  cursor: pointer;\n  -webkit-tap-highlight-color: transparent;\n  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;\n}\n.dsh-qmp button:disabled, .dsh-qmp-radio-option input:disabled { opacity: .45; cursor: not-allowed; }\n.dsh-qmp button:focus-visible, .dsh-qmp input:focus-visible, .dsh-qmp [tabindex]:focus-visible {\n  outline: 2px solid var(--dsw-focus-ring-color, var(--qmp-accent));\n  outline-offset: 2px;\n}\n.dsh-qmp .dsh-qmp-trigger {\n  display: inline-flex;\n  min-width: 0;\n  align-items: center;\n  gap: 7px;\n  max-width: 100%;\n  min-height: 30px;\n  padding: 5px 9px;\n  border-radius: 7px;\n  color: var(--qmp-muted);\n}\n.dsh-qmp .dsh-qmp-trigger:hover, .dsh-qmp .dsh-qmp-trigger[aria-expanded=\"true\"] { background: var(--qmp-hover); color: var(--qmp-fg); }\n/* 三段各自省略，长模型名不能把渠道和深度挤出入口。 */\n.dsh-qmp-trigger-label { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-trigger-channel { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-trigger-effort { min-width: 0; flex: 0 0 auto; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-trigger-chevron { flex: 0 0 auto; font-size: 11px; color: var(--qmp-muted); }\n/* Portal 不制造覆盖整页的透明命中层；真正的浮层自己参与命中。 */\n.dsh-qmp-portal { position: static; }\n.dsh-qmp-panel, .dsh-qmp-search, .dsh-qmp-settings-panel {\n  margin: 0;\n  padding: 0;\n  inset: auto;\n  min-width: 0;\n  border: 0;\n  border-radius: 13px;\n  color: var(--qmp-fg);\n  background: var(--qmp-bg);\n  box-shadow: var(--dsw-elevation-panel, 0 0 0 1px var(--qmp-border));\n  z-index: 1101;\n  outline: none;\n  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-thumb-l2, var(--qmp-border));\n  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-thumb-hover-l2, var(--qmp-muted));\n}\n.dsh-qmp-panel { display: flex; flex-direction: column; }\n/* 按内容展开；只在实际窗口装不下时收缩收藏列表，深度和团队入口不跟着滚走。 */\n.dsh-qmp-primary { display: flex; flex-direction: column; flex: 1 1 auto; width: 100%; min-width: 0; min-height: 0; max-height: inherit; padding: 14px 10px 10px; overflow-y: auto; overscroll-behavior: contain; border-radius: inherit; }\n.dsh-qmp-primary > * { flex-shrink: 0; }\n.dsh-qmp-current { margin-bottom: 10px; }\n.dsh-qmp-primary > .dsh-qmp-favorites { flex: 0 1 auto; min-height: 54px; overflow-y: auto; overscroll-behavior: contain; padding: 2px; }\n.dsh-qmp-header, .dsh-qmp-section-heading { display: flex; gap: 7px; align-items: center; }\n.dsh-qmp-header { justify-content: space-between; min-height: 28px; padding: 0 4px; margin-bottom: 13px; }\n.dsh-qmp-header strong { font-size: 14px; line-height: 21px; font-weight: 600; letter-spacing: -.15px; }\n.dsh-qmp .dsh-qmp-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: 0 0 28px; border-radius: 6px; font-size: 20px; line-height: 1; font-weight: 400; color: var(--qmp-muted); }\n.dsh-qmp .dsh-qmp-icon:hover { background: var(--qmp-hover); color: var(--qmp-fg); }\n.dsh-qmp-section-heading { min-height: 26px; margin: 0 4px 7px; color: var(--qmp-muted); font-size: 12px; line-height: 16px; font-weight: 500; }\n.dsh-qmp-count { color: var(--qmp-muted); font-size: 11px; font-variant-numeric: tabular-nums; opacity: .85; }\n.dsh-qmp .dsh-qmp-text-button { padding: 5px 7px; border-radius: 5px; font-size: 12px; line-height: 16px; color: var(--qmp-muted); }\n.dsh-qmp .dsh-qmp-text-button:hover, .dsh-qmp .dsh-qmp-text-button[aria-expanded=\"true\"] { color: var(--qmp-accent); background: var(--qmp-selected); }\n.dsh-qmp-section-heading > .dsh-qmp-text-button { margin-inline-start: auto; }\n.dsh-qmp-row { display: flex; align-items: stretch; gap: 2px; min-height: 54px; margin: 2px 0; border: 0; border-radius: 8px; }\n.dsh-qmp-row:hover { background: var(--qmp-hover); }\n.dsh-qmp-row.is-current, .dsh-qmp-row.is-current:hover { background: var(--qmp-selected); }\n.dsh-qmp .dsh-qmp-model { display: grid; grid-template-columns: minmax(0, 1fr) 18px; grid-template-rows: 20px 16px; align-content: center; column-gap: 8px; text-align: start; flex: 1 1 auto; min-width: 0; padding: 8px 9px; border-radius: 7px; }\n.dsh-qmp-model-name { grid-column: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: -.12px; }\n.dsh-qmp-provider { grid-column: 1; color: var(--qmp-muted); font-size: 12px; line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-check { display: flex; align-items: center; justify-content: center; grid-column: 2; grid-row: 1 / 3; align-self: center; color: var(--qmp-accent); font-size: 13px; font-weight: 600; }\n/* 收藏只改变图形实心/空心，不挪动行或改变当前模型的选中底色。按钮保留完整热区。 */\n.dsh-qmp .dsh-qmp-star { align-self: center; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 36px; width: 36px; height: 36px; margin-inline-end: 4px; border-radius: 7px; font-family: system-ui, sans-serif; font-size: 18px; line-height: 1; color: var(--qmp-muted); }\n.dsh-qmp .dsh-qmp-star:hover { background: color-mix(in srgb, var(--qmp-fg) 8%, transparent); color: var(--qmp-fg); }\n.dsh-qmp .dsh-qmp-star[aria-pressed=\"true\"] { color: var(--qmp-accent); }\n.dsh-qmp-effort, .dsh-qmp-team { margin-top: 13px; padding-top: 12px; border-top: 1px solid var(--qmp-border); }\n.dsh-qmp-effort-value { margin-inline-start: auto; color: var(--qmp-fg); font-size: 12px; font-weight: 500; text-align: end; }\n.dsh-qmp-five { position: relative; min-width: 0; }\n.dsh-qmp-scale { position: relative; display: grid; grid-template-columns: minmax(0,1fr); touch-action: pan-y; user-select: none; direction: ltr; cursor: pointer; }\n.dsh-qmp-scale input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; pointer-events: none; }\n.dsh-qmp-scale:has(:focus-visible) { outline: 2px solid var(--qmp-accent); border-radius: 6px; }\n.dsh-qmp-stop { position: relative; grid-area: 1 / 1; justify-self: center; display: grid; justify-items: center; align-items: center; grid-template-columns: minmax(0,1fr); grid-template-rows: 28px auto; color: var(--qmp-muted); font-size: 11px; }\n.dsh-qmp-stop > span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n.dsh-qmp-stop:not(:first-of-type)::before, .dsh-qmp-stop:only-of-type::before { content: ''; position: absolute; right: 50%; width: var(--qmp-segment); pointer-events: none; top: 13px; height: 2px; background: color-mix(in srgb,var(--qmp-fg) 18%,transparent); }\n.dsh-qmp-stop:only-of-type::before { right: 10%; }\n.dsh-qmp-stop.is-missing::before, .dsh-qmp-stop.is-missing + .dsh-qmp-stop::before { height: 1px; opacity: .46; }\n.dsh-qmp-stop i { position: relative; z-index: 1; width: 4px; height: 4px; border-radius: 50%; background: color-mix(in srgb,var(--qmp-fg) 32%,var(--qmp-bg)); }\n.dsh-qmp-stop.is-active { color: var(--qmp-accent); font-weight: 500; }\n.dsh-qmp-stop.is-active i { width: 10px; height: 10px; background: currentColor; }\n.dsh-qmp-stop.is-inherited i { background: var(--qmp-bg); border: 2px solid currentColor; }\n.dsh-qmp-stop[aria-disabled=true] { cursor: not-allowed; }\n.dsh-qmp-stop.is-missing { color: color-mix(in srgb,var(--qmp-muted) 55%,var(--qmp-bg)); }\n.dsh-qmp-stop.is-missing i { width: 5px; height: 5px; background: var(--qmp-bg); border: 1px solid currentColor; }\n.dsh-qmp-scale .dsh-qmp-stop:not([aria-disabled=true],.is-inherited):hover i { background: var(--qmp-accent); }\n.dsh-qmp-scale:has(input:disabled), .dsh-qmp-scale.is-stopped { opacity: .55; }\n.dsh-qmp-scale:has(input:disabled) { cursor: not-allowed; }\n/* 短暂提交仍阻止重复输入，但不让整个滑轨闪灰。 */\n@media (prefers-reduced-motion: no-preference) {\n  .dsh-qmp-primary .dsh-qmp-scale:has(input:disabled),\n  .dsh-qmp-settings-panel .dsh-qmp-scale:has(input:disabled) { transition: opacity 100ms ease 160ms; }\n}\n.dsh-qmp-choice { position: relative; display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 52%; border-radius: 3px; }\n.dsh-qmp-model-effort .dsh-qmp-choice { max-width: 100%; }\n.dsh-qmp-choice > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.dsh-qmp-choice::after { content: ''; width: 5px; height: 5px; margin: -3px 2px 0 0; flex: none; border: solid var(--qmp-muted); border-width: 0 1px 1px 0; transform: rotate(45deg); }\n.dsh-qmp-choice select { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; opacity: 0; font: inherit; }\n.dsh-qmp-choice:has(:focus-visible) { outline: 2px solid var(--qmp-accent); }\n.dsh-qmp-depth-error { position: absolute; z-index: 2; bottom: 0; inset-inline: 0; text-align: center; font-size: 11px; line-height: 16px; color: var(--qmp-fg); background: var(--qmp-bg); pointer-events: none; }\n.dsh-qmp-five.is-compact .dsh-qmp-depth-error { inset-inline: -58px -28px; top: 23px; bottom: auto; background: transparent; }\n.dsh-qmp .dsh-qmp-team-toggle { display: flex; width: 100%; min-height: 36px; gap: 12px; align-items: center; justify-content: space-between; padding: 4px 6px; border-radius: 7px; }\n.dsh-qmp .dsh-qmp-team-toggle:hover:not(:disabled) { background: var(--qmp-hover); }\n.dsh-qmp-team-label { font-size: 12px; font-weight: 500; }\n.dsh-qmp-switch-track { position: relative; display: block; flex: 0 0 30px; width: 30px; height: 18px; padding: 3px; border-radius: 99px; corner-shape: round; background: color-mix(in srgb, var(--qmp-fg) 24%, var(--qmp-bg)); transition: background-color 120ms ease; }\n.dsh-qmp-switch-thumb { display: block; width: 12px; height: 12px; border-radius: 50%; corner-shape: round; background: var(--dsw-alias-switch-thumb, Canvas); box-shadow: var(--dsw-shadow-lv1, none); }\n.dsh-qmp-team-toggle[aria-checked=\"true\"] .dsh-qmp-switch-track { background: var(--qmp-accent); }\n.dsh-qmp-team-toggle[aria-checked=\"true\"] .dsh-qmp-switch-thumb { margin-inline-start: 12px; background: var(--dsw-alias-label-on-color, Canvas); }\n.dsh-qmp-team-confirm { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; padding: 9px; border-radius: 7px; background: var(--qmp-surface); }\n.dsh-qmp-team-confirm p { width: 100%; margin: 0 0 3px; color: var(--qmp-muted); font-size: 12px; }\n.dsh-qmp-team-confirm button { padding: 5px 8px; border-radius: 5px; background: var(--qmp-bg); font-size: 12px; }\n.dsh-qmp-team-confirm button:hover { box-shadow: 0 0 0 1px var(--qmp-border); }\n/* 设置和全部模型同为右侧 Portal；主面板完全不承载设置内容，避免高度伸缩。 */\n.dsh-qmp-settings-panel { display: flex; flex-direction: column; padding: 14px 10px 10px; overflow-y: auto; overscroll-behavior: contain; }\n.dsh-qmp-settings-fields { display: grid; gap: 18px; padding: 2px 4px 4px; }\n.dsh-qmp-settings-section { min-width: 0; }\n.dsh-qmp-settings-section + .dsh-qmp-settings-section { border-top: 1px solid var(--qmp-border); padding-top: 14px; }\n.dsh-qmp-settings-section h3 { margin: 0 0 8px; color: var(--qmp-muted); font-size: 12px; font-weight: 500; }\n.dsh-qmp-language { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }\n.dsh-qmp-language + .dsh-qmp-language { margin-top: 8px; }\n.dsh-qmp-language h3 { margin: 0; }\n.dsh-qmp-language [role=\"radiogroup\"] { display: flex; padding: 2px; border-radius: 8px; background: var(--qmp-hover); }\n.dsh-qmp-language label { position: relative; min-width: 66px; text-align: center; cursor: pointer; }\n.dsh-qmp-language input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }\n.dsh-qmp-language span { display: block; padding: 5px 9px; border-radius: 6px; font-size: 12px; color: var(--qmp-muted); }\n.dsh-qmp-language label:hover input:not(:checked) + span { background: var(--qmp-hover); color: var(--qmp-fg); }\n.dsh-qmp-language input:checked + span { background: var(--qmp-bg); color: var(--qmp-accent); font-weight: 600; }\n.dsh-qmp-language input:focus-visible + span { outline: 2px solid var(--qmp-accent); }\n.dsh-qmp-radio-group { display: grid; gap: 3px; }\n.dsh-qmp-radio-option { display: flex; align-items: center; gap: 9px; min-height: 37px; padding: 5px 8px; border-radius: 7px; cursor: pointer; font-size: 13px; }\n.dsh-qmp-radio-option:hover { background: var(--qmp-hover); }\n.dsh-qmp-radio-option:has(input:checked) { background: var(--qmp-selected); color: var(--qmp-accent); }\n.dsh-qmp .dsh-qmp-radio-option input[type=\"radio\"] { appearance: auto; -webkit-appearance: auto; flex: 0 0 auto; width: 16px; height: 16px; accent-color: var(--qmp-accent); cursor: pointer; }\n.dsh-qmp-radio-option:has(input:focus-visible) { outline: 2px solid var(--qmp-accent); outline-offset: -2px; }\n.dsh-qmp-settings-panel .dsh-qmp-section-heading { position: relative; margin-inline: 0; }\n.dsh-qmp .dsh-qmp-help-icon { display: grid; place-items: center; flex: 0 0 24px; height: 24px; cursor: help; border-radius: 50%; }\n.dsh-qmp-help-icon:hover, .dsh-qmp-help-icon:focus-visible { color: var(--qmp-accent); }\n.dsh-qmp-settings-help { display: none; position: absolute; inset-inline: 0; bottom: 100%; z-index: 1; padding: 8px 10px; border: 1px solid var(--qmp-border); border-radius: 7px; background: var(--qmp-bg); color: var(--qmp-fg); font-weight: 400; line-height: 18px; }\n.dsh-qmp-help-icon:is(:hover, :focus-visible) + .dsh-qmp-settings-help { display: block; }\n.dsh-qmp-settings-feedback { margin: 0; color: var(--qmp-muted); font-size: 11px; line-height: 16px; }\n.dsh-qmp-settings-feedback:empty { display: none; }\n.dsh-qmp-settings-feedback[role=\"alert\"] { color: var(--qmp-fg); }\n.dsh-qmp-hint { color: var(--qmp-muted); font-size: 12px; line-height: 20px; margin: 10px 7px; }\n.dsh-qmp-status { flex: 1; min-width: 0; text-align: end; color: var(--qmp-muted); font-size: 12px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n/* 很快完成的会话写入无需闪出一帧“正在保存”；长请求仍有可见反馈，不改变标题栏几何。 */\n.dsh-qmp-status.is-saving { animation: dsh-qmp-saving 1ms linear 160ms backwards; }\n@keyframes dsh-qmp-saving { from { opacity: 0; } to { opacity: 1; } }\n.dsh-qmp-error { display: flex; gap: 6px; align-items: center; height: 36px; margin: 5px 4px 0; padding: 5px 7px; border-radius: 6px; background: var(--qmp-surface); font-size: 12px; line-height: 16px; }\n.dsh-qmp-error span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n/* 右列高度/位置是独立视口预算，不继承收藏内容高度，也不做位置动画。 */\n.dsh-qmp-search { display: flex; flex-direction: column; padding: 14px 10px 10px; }\n.dsh-qmp-search .dsh-qmp-header { flex: 0 0 28px; margin-bottom: 10px; }\n.dsh-qmp-query-wrap { position: relative; flex: 0 0 36px; margin: 0 4px; }\n.dsh-qmp-query-wrap::before { content: ''; pointer-events: none; position: absolute; width: 16px; height: 16px; inset-inline-start: 10px; top: 10px; background: var(--qmp-muted); mask: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5'%3E%3Ccircle cx='6.8' cy='6.8' r='4.5'/%3E%3Cpath d='m10.2 10.2 3.5 3.5'/%3E%3C/svg%3E\") center / contain no-repeat; }\n.dsh-qmp .dsh-qmp-query { display: block; width: 100%; height: 36px; padding: 8px 10px 8px 33px; border: 0; border-radius: 7px; color: var(--qmp-fg); background: var(--qmp-surface); font-size: 12px; line-height: 20px; }\n.dsh-qmp-query::placeholder { color: var(--qmp-muted); opacity: 1; }\n.dsh-qmp-query::-webkit-search-decoration { -webkit-appearance: none; }\n.dsh-qmp-query::-webkit-search-cancel-button { cursor: pointer; }\n.dsh-qmp-results { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin-top: 10px; }\n.dsh-qmp-replace { padding: 9px; margin: 10px 4px 0; border-radius: 8px; background: var(--qmp-surface); max-height: 48%; overflow-y: auto; flex-shrink: 0; font-size: 12px; line-height: 17px; }\n.dsh-qmp-replace p { margin: 0 0 6px; font-weight: 500; }\n.dsh-qmp .dsh-qmp-replace-option { display: block; width: 100%; text-align: start; border-radius: 5px; margin: 3px 0; padding: 6px 7px; overflow-wrap: anywhere; }\n.dsh-qmp-replace-option:hover { color: var(--qmp-accent); background: var(--qmp-selected); }\n/* 渠道使用实体底色、强调边与标题层级，滚动时保留所属渠道；不靠微小副标题区分。 */\n.dsh-qmp-channel { margin: 0 2px 14px; border: 1px solid var(--qmp-border); border-radius: 9px; }\n.dsh-qmp-channel:last-child { margin-bottom: 2px; }\n.dsh-qmp-channel-heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 9px; border-inline-start: 3px solid var(--qmp-accent); border-bottom: 1px solid var(--qmp-border); border-radius: 8px 8px 0 0; background: var(--qmp-surface); }\n.dsh-qmp-channel-badge { flex: 0 0 auto; color: var(--qmp-accent); background: var(--qmp-selected); padding: 4px; border-radius: 5px; font-size: 10px; font-weight: 700; }\n.dsh-qmp-channel-name { display: flex; flex: 1; flex-direction: column; min-width: 0; }\n.dsh-qmp-channel-name strong { font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-channel-name > span { color: var(--qmp-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-channel > .dsh-qmp-row { margin: 3px; }\n.dsh-qmp-channel-filter { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; margin: 8px 4px 0; font-size: 12px; color: var(--qmp-muted); }\n.dsh-qmp-channel-filter > span { flex: 0 0 auto; }\n.dsh-qmp-channel-filter select { font: inherit; color: var(--qmp-fg); background: var(--qmp-surface); min-width: 0; flex: 1; height: 30px; border: 1px solid var(--qmp-border); border-radius: 6px; padding: 3px 6px; }\n.dsh-qmp-channel-filter select:focus-visible { outline: 2px solid var(--qmp-accent); outline-offset: 1px; }\n/* 排序手柄与选模型、星标三者热区分离；插入线不占位，不因拖动重排触发误点。 */\n.dsh-qmp .dsh-qmp-drag { flex: 0 0 26px; width: 26px; display: flex; align-items: center; justify-content: center; border-radius: 6px; color: var(--qmp-muted); cursor: grab; touch-action: none; user-select: none; }\n.dsh-qmp .dsh-qmp-drag:hover { background: var(--qmp-hover); color: var(--qmp-fg); }\n.dsh-qmp .is-dragging .dsh-qmp-drag { cursor: grabbing; color: var(--qmp-accent); }\n.dsh-qmp-row.is-dragging { outline: 1px dashed var(--qmp-accent); outline-offset: -1px; }\n.dsh-qmp-row.drop-before { box-shadow: 0 -2px 0 var(--qmp-accent); }\n.dsh-qmp-row.drop-after { box-shadow: 0 2px 0 var(--qmp-accent); }\n.dsh-qmp-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }\n@media (max-width: 420px) {\n  .dsh-qmp-primary, .dsh-qmp-search, .dsh-qmp-settings-panel { padding: 10px 8px 8px; }\n  .dsh-qmp .dsh-qmp-star { flex-basis: 40px; width: 40px; height: 40px; }\n  .dsh-qmp .dsh-qmp-icon { width: 32px; height: 32px; }\n  .dsh-qmp .dsh-qmp-query { font-size: 16px; }\n}\n@media (prefers-reduced-motion: reduce) { .dsh-qmp button, .dsh-qmp-switch-track { transition: none; } .dsh-qmp-status.is-saving { animation: none; } }\n@media (forced-colors: active) {\n  .dsh-qmp-panel, .dsh-qmp-search, .dsh-qmp-settings-panel { outline: 1px solid CanvasText; }\n  .dsh-qmp-row.is-current { outline: 1px solid Highlight; outline-offset: -1px; }\n  .dsh-qmp .dsh-qmp-star[aria-pressed=\"true\"] { color: Highlight; }\n  .dsh-qmp-switch-track { outline: 1px solid ButtonText; }\n  .dsh-qmp-switch-thumb { background: ButtonText; }\n  .dsh-qmp-stop i { forced-color-adjust: none; background: ButtonText; }\n  .dsh-qmp-stop.is-active i { background: Highlight; }\n  .dsh-qmp-stop.is-inherited i { background: Canvas; border-color: Highlight; }\n  .dsh-qmp-stop.is-missing i { background: Canvas; border-color: GrayText; }\n}\n\n/* 扩展层沿用紧凑层的实体表面、标题、渠道、行、开关、星标和滑块，只调整布局。 */\n.dsh-qmp .dsh-qmp-wide {\n  position: fixed; inset: 0; margin: auto; width: min(988px, 100vw - 24px); height: min(724px, 100vh - 24px);\n  padding: 0; isolation: isolate;\n}\n.dsh-qmp-wide > .dsh-qmp-header { margin: 0; padding: 12px 14px; border-bottom: 1px solid var(--qmp-border); flex-basis: auto; }\n.dsh-qmp-wide > .dsh-qmp-header .dsh-qmp-count { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp-wide-body { display: flex; position: relative; min-height: 0; flex: 1; }\n.dsh-qmp-catalog { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 12px 10px 10px; container-type: inline-size; }\n.dsh-qmp-catalog .dsh-qmp-results { margin-top: 0; scroll-padding-block: 56px 6px; }\n.dsh-qmp-wide .dsh-qmp-channel-heading { flex-wrap: wrap; }\n.dsh-qmp-wide .dsh-qmp-fold-toggle { display: flex; align-items: center; flex: 1 1 180px; min-width: 0; gap: 8px; min-height: 28px; }\n.dsh-qmp-fold-toggle > svg { flex: none; color: var(--qmp-muted); }\n.dsh-qmp-fold-toggle[aria-expanded=\"false\"] > svg { transform: rotate(-90deg); }\n.dsh-qmp-wide .dsh-qmp-fold-toggle[aria-disabled=\"true\"] { cursor: default; }\n.dsh-qmp-fold-toggle[aria-disabled=\"true\"] > svg { visibility: hidden; }\n.dsh-qmp-quota, .dsh-qmp-meter { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--qmp-muted); overflow-wrap: anywhere; }\n.dsh-qmp-meter b { font-weight: 500; font-variant-numeric: tabular-nums; color: var(--qmp-fg); }\n.dsh-qmp-wide .dsh-qmp-channel-heading:has(.dsh-qmp-amounts) .dsh-qmp-fold-toggle { flex-basis: 128px; }\n.dsh-qmp-quota.dsh-qmp-amounts { gap: 6px 16px; }\n.dsh-qmp-amounts .dsh-qmp-meter { gap: 5px; flex-wrap: nowrap; }\n.dsh-qmp-meter .dsh-qmp-balance { color: var(--qmp-accent); font-weight: 600; }\n@container (max-width: 650px) {\n  .dsh-qmp-quota.dsh-qmp-amounts { width: 100%; gap: 6px 14px; padding-block: 3px; }\n}\n.dsh-qmp-gauge { width: 34px; height: 4px; border-radius: 4px; background: var(--qmp-border); overflow: hidden; }\n.dsh-qmp-gauge span { display: block; height: 100%; background: var(--qmp-accent); }\n.dsh-qmp-fold { display: grid; grid-template-rows: 0fr; visibility: hidden; isolation: isolate; }\n.dsh-qmp-fold.is-open { grid-template-rows: 1fr; visibility: visible; }\n.dsh-qmp-fold > div { min-height: 0; overflow: clip; }\n.dsh-qmp-columns, .dsh-qmp-wide .dsh-qmp-row { display: grid; grid-template-columns: minmax(0,1fr) 64px minmax(204px,41%) 40px; column-gap: 4px; align-items: center; }\n.dsh-qmp-columns { margin: 0 6px; padding-block: 14px; line-height: 18px; color: var(--qmp-muted); font-size: 12px; }\n.dsh-qmp-columns span:first-child { padding-inline-start: 9px; }\n.dsh-qmp-columns span:nth-child(even), .dsh-qmp-no-toggle { color: var(--qmp-muted); text-align: center; }\n.dsh-qmp-wide .dsh-qmp-row { margin: 3px; }\n.dsh-qmp-wide .dsh-qmp-team-toggle.dsh-qmp-thinking { width: 42px; justify-self: center; justify-content: center; }\n.dsh-qmp-model-effort { display: grid; align-items: center; grid-template-columns: minmax(0, 116px) minmax(60px, 1fr) 28px; gap: 5px; min-width: 0; }\n.dsh-qmp-model-effort .dsh-qmp-effort-value { margin: 0; text-align: start; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }\n.dsh-qmp-model-effort .dsh-qmp-count { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-qmp .dsh-qmp-reset:disabled { opacity: .3; }\n.dsh-qmp-wide-footer { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 16px; font-size: 12px; border-top: 1px solid var(--qmp-border); }\n.dsh-qmp-wide-footer span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.dsh-qmp-wide-footer [role=\"status\"] { color: var(--qmp-muted); }\n@container (max-width: 530px) {\n  .dsh-qmp-columns { display: none; }\n  .dsh-qmp-catalog .dsh-qmp-results { margin-top: 10px; }\n  .dsh-qmp-wide .dsh-qmp-row { grid-template-columns: 42px minmax(0,1fr) 40px; padding-bottom: 4px; }\n  .dsh-qmp-wide .dsh-qmp-model { grid-column: 1 / 3; grid-row: 1; }\n  .dsh-qmp-wide .dsh-qmp-star { grid-column: 3; grid-row: 1; }\n  .dsh-qmp-model-effort { grid-column: 2 / 4; margin-inline-end: 8px; }\n}\n@media (max-width: 723px) {\n  .dsh-qmp-catalog .dsh-qmp-query-wrap { margin-inline-start: 42px; }\n}\n@media (max-height: 440px) {\n  .dsh-qmp-wide .dsh-qmp-columns, .dsh-qmp-wide-footer span:first-child { display: none; }\n  .dsh-qmp-wide-footer { padding: 4px 12px; }\n  .dsh-qmp-catalog { overflow: auto; }\n  .dsh-qmp-catalog .dsh-qmp-results { min-height: 108px; margin-top: 5px; }\n}\n@media (prefers-reduced-motion: no-preference) {\n  .dsh-qmp-wide { animation: dsh-qmp-expand 200ms cubic-bezier(.16,1,.3,1); }\n  @keyframes dsh-qmp-expand { from { opacity: .3; transform: scale(.975); } }\n  .dsh-qmp-fold { transition: grid-template-rows 180ms ease-out, visibility 180ms; }\n  .dsh-qmp-fold-toggle > svg { transition: transform 160ms ease-out; }\n  .dsh-qmp-row { transition: background-color 120ms ease; }\n  .dsh-qmp-switch-thumb { transition: margin-inline-start 150ms ease-out; }\n  .dsh-qmp-star svg, .dsh-qmp-reset svg { transition: transform 120ms ease-out; }\n  .dsh-qmp-star:active svg { transform: scale(.82); }\n  .dsh-qmp-reset:enabled:not([aria-disabled=\"true\"]):hover svg { transform: rotate(-30deg); }\n}\n\n/* 双视图左栏：根节点不带 .dsh-qmp，只继承主题变量；宽度由组件内联控制，这里负责过渡与外观。 */\n.dsh-qmp .dsh-qmp-sidebar {\n  position: relative;\n  flex: 0 0 auto;\n  align-self: stretch;\n  display: block;\n  box-sizing: border-box;\n  min-width: 0;\n  min-height: 0;\n  max-width: none;\n  overflow: hidden;\n  color: var(--qmp-fg);\n  background: var(--qmp-bg);\n  border-inline-end: 1px solid var(--qmp-border);\n  transition: width 200ms cubic-bezier(.2, .7, .2, 1);\n}\n.dsh-qmp .dsh-qmp-sidebar.is-resizing { transition: none; }\n/* 窄窗：脱离 flex 流，变为左上角浮动菜单触发按钮，与右侧搜索框同高对齐。 */\n.dsh-qmp .dsh-qmp-sidebar.is-narrow {\n  position: absolute;\n  inset-inline-start: 8px;\n  top: 12px;\n  width: auto;\n  height: auto;\n  overflow: visible;\n  background: transparent;\n  border: 0;\n  z-index: 10;\n  transition: none;\n}\n\n.dsh-qmp-sidebar .dsh-qmp-side-inner {\n  position: relative;\n  display: flex;\n  flex: none;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  padding: 16px 10px 14px;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  scrollbar-width: thin;\n  scrollbar-color: color-mix(in srgb, var(--qmp-fg) 18%, transparent) transparent;\n  opacity: 1;\n  visibility: visible;\n  transition: opacity 140ms ease;\n}\n.dsh-qmp-sidebar.is-collapsed .dsh-qmp-side-inner {\n  opacity: 0;\n  visibility: hidden;\n  pointer-events: none;\n  transition: opacity 80ms ease;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-head {\n  display: flex;\n  flex: none;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  min-height: 26px;\n  margin: 0 0 8px;\n  padding-inline-start: 10px;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-caption {\n  color: var(--qmp-muted);\n  font-size: 12px;\n  line-height: 16px;\n  font-weight: 500;\n  letter-spacing: .02em;\n  white-space: nowrap;\n}\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-collapse,\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  justify-content: center;\n  width: 26px;\n  height: 26px;\n  padding: 0;\n  border: 0;\n  border-radius: 6px;\n  color: var(--qmp-muted);\n  background: transparent;\n  cursor: pointer;\n  transition: background-color 120ms ease, color 120ms ease;\n}\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-collapse:hover,\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand:hover {\n  color: var(--qmp-fg);\n  background: var(--qmp-hover);\n}\n.dsh-qmp-sidebar .dsh-qmp-side-nav { flex: none; min-width: 0; }\n\n.dsh-qmp-sidebar .dsh-qmp-side-track { position: relative; display: flex; flex-direction: column; }\n/* 选中底色单独一层，按目标条目的实测位置滑动；条目本身不再各画一块。 */\n.dsh-qmp-sidebar .dsh-qmp-side-indicator {\n  position: absolute;\n  inset-inline: 0;\n  top: 0;\n  z-index: 0;\n  border-radius: 7px;\n  background: var(--qmp-selected);\n  pointer-events: none;\n  transition: transform 200ms cubic-bezier(.2, .7, .2, 1), height 200ms cubic-bezier(.2, .7, .2, 1);\n  will-change: transform;\n}\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item {\n  position: relative;\n  z-index: 1;\n  display: flex;\n  flex: none;\n  align-items: center;\n  gap: 7px;\n  width: 100%;\n  height: 40px;\n  margin: 0 0 3px;\n  padding: 0 10px;\n  border: 0;\n  border-radius: 7px;\n  color: var(--qmp-fg);\n  background: transparent;\n  font-size: 13px;\n  line-height: 20px;\n  font-weight: 400;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color 120ms ease, color 120ms ease;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-item:last-child { margin-bottom: 0; }\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-children .dsh-qmp-side-item { padding-inline-start: 34px; }\n.dsh-qmp-sidebar .dsh-qmp-side-item[data-qmp-active=\"true\"] .dsh-qmp-side-label { color: var(--qmp-accent); }\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item:hover {\n  color: var(--qmp-fg);\n  background: var(--qmp-hover);\n}\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-pressed=\"true\"],\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-pressed=\"true\"]:hover,\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-checked=\"true\"],\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-checked=\"true\"]:hover {\n  color: var(--qmp-accent);\n  background: transparent;\n  font-weight: 600;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-icon {\n  display: inline-flex;\n  flex: 0 0 17px;\n  align-items: center;\n  justify-content: center;\n  width: 17px;\n  height: 17px;\n  color: currentColor;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-icon svg { display: block; width: 16px; height: 16px; }\n.dsh-qmp-sidebar .dsh-qmp-side-label {\n  flex: 1 1 auto;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-count {\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n  color: var(--qmp-muted);\n  font-size: 11px;\n  line-height: 16px;\n  font-weight: 400;\n  font-variant-numeric: tabular-nums;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-item[aria-pressed=\"true\"] .dsh-qmp-side-count,\n.dsh-qmp-sidebar .dsh-qmp-side-item[aria-checked=\"true\"] .dsh-qmp-side-count {\n  color: inherit;\n  font-weight: 600;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-rule {\n  flex: none;\n  height: 1px;\n  margin: 10px 6px 12px;\n  border: 0;\n  background: var(--qmp-border);\n}\n\n/* 收折后的 44px 图标栏：展开按钮 + 竖排标题，不参与原导航的 Tab 顺序。 */\n.dsh-qmp-sidebar .dsh-qmp-side-rail {\n  position: absolute;\n  inset: 0;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 10px;\n  padding-top: 13px;\n  opacity: 0;\n  visibility: hidden;\n  pointer-events: none;\n  transition: opacity 100ms ease;\n}\n.dsh-qmp-sidebar.is-collapsed .dsh-qmp-side-rail {\n  opacity: 1;\n  visibility: visible;\n  pointer-events: auto;\n  transition: opacity 160ms ease 90ms;\n}\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand {\n  width: 30px;\n  height: 30px;\n  border-radius: 7px;\n}\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand:hover {\n  color: var(--qmp-accent);\n  background: var(--qmp-selected);\n}\n.dsh-qmp-sidebar .dsh-qmp-side-rail-label {\n  color: var(--qmp-muted);\n  font-size: 11px;\n  line-height: 1;\n  letter-spacing: .18em;\n  writing-mode: vertical-rl;\n  user-select: none;\n  -webkit-user-select: none;\n}\n\n/* 右缘 9px 拖拽热区，不占布局；悬停、键盘聚焦与拖动时显示强调条。 */\n.dsh-qmp-sidebar .dsh-qmp-side-resizer {\n  position: absolute;\n  inset-block: 0;\n  inset-inline-end: 0;\n  z-index: 3;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 9px;\n  cursor: col-resize;\n  touch-action: none;\n  outline: none;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-resizer::before {\n  content: '';\n  display: block;\n  width: 3px;\n  height: 32px;\n  border-radius: 99px;\n  background: transparent;\n  transition: background-color 140ms ease;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-resizer:hover::before,\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-resizer:focus-visible::before,\n.dsh-qmp .dsh-qmp-sidebar.is-resizing .dsh-qmp-side-resizer::before { background: var(--qmp-accent); }\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-resizer:focus-visible {\n  outline: 2px solid var(--dsw-focus-ring-color, var(--qmp-accent));\n  outline-offset: -3px;\n  border-radius: 5px;\n}\n.dsh-qmp-sidebar.is-collapsed .dsh-qmp-side-resizer { display: none; }\n/* 拖动时全局只保留调整列宽光标，避免划过正文时选中文字。 */\n.dsh-qmp-side-resizing,\n.dsh-qmp-side-resizing * {\n  cursor: col-resize !important;\n  user-select: none !important;\n  -webkit-user-select: none !important;\n}\n\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 36px;\n  height: 36px;\n  padding: 0;\n  border: 0;\n  border-radius: 10px;\n  color: var(--qmp-fg);\n  background: var(--qmp-bg);\n  box-shadow: var(--dsw-elevation-panel, 0 0 0 1px var(--qmp-border)),\n    0 2px 8px color-mix(in srgb, var(--qmp-fg) 12%, transparent);\n  cursor: pointer;\n  transition: color 120ms ease, box-shadow 120ms ease;\n}\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger:hover,\n.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger[aria-expanded=\"true\"] {\n  color: var(--qmp-accent);\n  box-shadow: 0 0 0 1px var(--qmp-accent),\n    0 2px 8px color-mix(in srgb, var(--qmp-fg) 12%, transparent);\n}\n.dsh-qmp-sidebar .dsh-qmp-side-trigger .dsh-qmp-side-icon {\n  flex: none;\n  width: 18px;\n  height: 18px;\n}\n.dsh-qmp-sidebar .dsh-qmp-side-trigger .dsh-qmp-side-icon svg { width: 18px; height: 18px; }\n.dsh-qmp-sidebar .dsh-qmp-side-flyout {\n  position: absolute;\n  inset-inline-start: 0;\n  top: calc(100% + 8px);\n  z-index: 2;\n  width: 232px;\n  max-width: calc(100vw - 32px);\n  max-height: min(360px, calc(100vh - 120px));\n  max-height: min(360px, calc(100dvh - 120px));\n  padding: 8px;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n  border-radius: 12px;\n  color: var(--qmp-fg);\n  background: var(--qmp-bg);\n  box-shadow: var(--dsw-elevation-panel, 0 0 0 1px var(--qmp-border)),\n    0 10px 28px color-mix(in srgb, var(--qmp-fg) 14%, transparent);\n  transform-origin: top left;\n  animation: dsh-qmp-side-flyout-in 160ms cubic-bezier(.2, .7, .2, 1);\n  scrollbar-width: thin;\n  scrollbar-color: color-mix(in srgb, var(--qmp-fg) 18%, transparent) transparent;\n}\n@keyframes dsh-qmp-side-flyout-in {\n  from { opacity: 0; transform: translateY(-4px) scale(.98); }\n  to { opacity: 1; transform: none; }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .dsh-qmp .dsh-qmp-sidebar,\n  .dsh-qmp-sidebar .dsh-qmp-side-inner,\n  .dsh-qmp-sidebar .dsh-qmp-side-rail,\n  .dsh-qmp-sidebar .dsh-qmp-side-indicator,\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item,\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-collapse,\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand,\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger,\n  .dsh-qmp-sidebar .dsh-qmp-side-resizer::before { transition: none !important; }\n  .dsh-qmp-sidebar .dsh-qmp-side-flyout { animation: none !important; }\n}\n@media (forced-colors: active) {\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger,\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-flyout { outline: 1px solid CanvasText; }\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-pressed=\"true\"],\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-checked=\"true\"] {\n    outline: 1px solid Highlight;\n    outline-offset: -1px;\n  }\n  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-resizer:focus-visible::before { background: Highlight; }\n}\n");
   }
 });

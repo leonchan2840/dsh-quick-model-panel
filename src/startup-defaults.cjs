@@ -1,5 +1,5 @@
 'use strict';
-const { selectionFor } = require('./logic.cjs');
+const { selectionFor, levelsFor } = require('./logic.cjs');
 
 function isFreshConversation({ agent, source, signal }) {
   const header = agent?.session?.header;
@@ -12,6 +12,23 @@ function isBlankRoot(ctx, agent) {
   if (!header || header.isSeeded || header.origin === 'subagent') return false;
   const boundary = ctx.agents.turnBoundaryOf(agent.session);
   return boundary.lastTurn === 0 && boundary.openTurnStartSeq === null;
+}
+
+function nextSelection(projections, session) {
+  const snapshot = typeof projections.getProjections === 'function'
+    ? projections.getProjections(session, ['modelSelection'])
+    : projections.snapshot(session, ['modelSelection']);
+  // 停止的投影仍会返回旧值；只有明确的 null 才表示没有选择。
+  if (snapshot.meta?.modelSelection?.error) return undefined;
+  return snapshot.values.modelSelection?.next;
+}
+
+function draftTeamState(projections, session) {
+  // 客户端视图会把未设置和手动关闭都显示为 false，必须读原始状态。
+  const view = session.readonlyView?.();
+  if (typeof view?.getState !== 'function') return projections.stateOf(session, 'agentTeam');
+  const entry = view.getState('agentTeam');
+  return entry?.meta.registered && !entry.meta.error ? entry.value : undefined;
 }
 
 // 事件 seq 而非当前值表示所有权：用户手动 A→B→A 也必须保留其最后一次选择。
@@ -27,7 +44,6 @@ function createDefaultApplier(ctx, config) {
     lastEvents.get(session)?.[field] === owned[field];
   async function apply({ agent, signal }, { team, effort }, draft = false) {
     const { session } = agent;
-    const selectionState = () => ctx.sessionProjections.snapshot(session, ['modelSelection']).values.modelSelection;
     if (signal?.aborted || (draft && !isBlankRoot(ctx, agent))) return;
     // 先补齐上次已追加却未确认落盘的事件；切成“跟随系统”也不应遗留未持久化记录。
     const pending = ownership.get(agent);
@@ -36,12 +52,11 @@ function createDefaultApplier(ctx, config) {
       await ctx.sessions.flush(session);
       ownership.set(agent, { ...pending, teamNeedsFlush: false, modelNeedsFlush: false });
     }
-    const teamState = draft ? ctx.sessionProjections.stateOf(session, 'agentTeam') : undefined;
     if (team === 'on' || team === 'off') {
+      const teamState = draft ? draftTeamState(ctx.sessionProjections, session) : undefined;
       const enabled = team === 'on';
-      const actual = ctx.agentTeams.isEnabled(agent);
       const mayChange = !draft || (teamState && (teamState.enabled === undefined || owns(session, ownership.get(agent), 'team')));
-      if (mayChange && actual !== enabled) {
+      if (mayChange && ctx.agentTeams.isEnabled(agent) !== enabled) {
         // setEnabled 在首次 await flush 前同步追加事件；即使 flush 失败，下一次刷新也能重试持久化而不覆写手选。
         const write = ctx.agentTeams.setEnabled(agent, enabled, signal);
         const seq = lastEvents.get(session)?.team;
@@ -51,7 +66,7 @@ function createDefaultApplier(ctx, config) {
       }
     }
     if (!effort || signal?.aborted || (draft && !isBlankRoot(ctx, agent))) return;
-    const projected = selectionState()?.next;
+    const projected = nextSelection(ctx.sessionProjections, session);
     if (!(projected === null || (draft && projected && owns(session, ownership.get(agent), 'model')))) return;
     const initial = agent.model.current();
     if (!initial) return;
@@ -63,11 +78,13 @@ function createDefaultApplier(ctx, config) {
       return;
     }
     if (!raw || signal?.aborted || (draft && !isBlankRoot(ctx, agent))) return;
-    const latest = selectionState()?.next;
+    const latest = nextSelection(ctx.sessionProjections, session);
     if (!(latest === null || (draft && latest && owns(session, ownership.get(agent), 'model')))) return;
     const current = agent.model.current();
     if (current?.provider !== initial.provider || current?.model !== initial.model) return;
-    const next = selectionFor({ provider: current.provider, id: current.model, raw }, effort);
+    const model = { provider: current.provider, id: current.model, raw };
+    if (!levelsFor(model).some(level => level.id === effort)) return;
+    const next = selectionFor(model, effort);
     if (current.reasoningEffort === next.reasoningEffort) return;
     // 只记新会话的深度，不走会更新 profile 默认模型的远程选择入口。
     agent.model.select(next);
@@ -107,6 +124,12 @@ function createDefaultApplier(ctx, config) {
   }
   return {
     onEvent,
+    ownsModel: id => {
+      for (const agent of ctx.agents.list()) {
+        if (agent.session.id === id) return owns(agent.session, ownership.get(agent), 'model');
+      }
+      return false;
+    },
     onCreated: async event => {
       if (!isFreshConversation(event)) return;
       const startedAt = revision;

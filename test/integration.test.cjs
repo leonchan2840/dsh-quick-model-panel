@@ -2,7 +2,7 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const { effortState, teamDecision, sharedFavorites } = require('../src/host-view.cjs');
-const { resolveEffort, selectionFor, createFavorites } = require('../src/logic.cjs');
+const { resolveEffort, selectionFor, createFavorites, effortOptions } = require('../src/logic.cjs');
 const { horizontalLayout, triggerSummary } = require('../src/view.cjs');
 const { buildClient } = require('../build.cjs');
 const root = path.join(__dirname, '..');
@@ -25,7 +25,25 @@ test('no selected model/no effort yields no slider',()=>{assert.deepEqual(effort
 test('trigger shows the committed catalog effort name rather than its opaque ID',()=>{
  const m={provider:'p',id:'m',name:'GPT Example',raw:{reasoning:{efforts:[{id:'l',name:'低'},{id:'h',name:'高'}],defaultEffort:'l'}}};
  const e=effortState(m,{reasoningEffort:'h'},resolveEffort,'默认');
- assert.deepEqual(triggerSummary(m.name,e.levels,e.index,'选择模型'),{model:'GPT Example',effort:'高',text:'GPT Example · 高'});
+ assert.deepEqual(triggerSummary(m.name,e.levels,e.index,'选择模型',undefined,'p'),{model:'GPT Example',channel:'p',effort:'高',text:'p · GPT Example · 高'});
+});
+test('same model on different channels remains distinguishable before catalog loading',()=>{
+ for(const provider of ['a','b']) assert.equal(triggerSummary('m',[],-1,'Choose',undefined,provider).text,provider+' · m');
+ assert.equal(triggerSummary(undefined,[],-1,'Choose',undefined,'old').text,'Choose');
+});
+test('default effort merges partial catalogs in native order without a schema without changing model levels',()=>{
+ const x=model('x',['high','max','custom','off'],'high'), y=model('y',['low','x-high','minimal','high','other'],'low');
+ assert.deepEqual(effortOptions([x,y],'medium').map(e=>e.id),['high','max','custom','off','low','x-high','minimal','other','medium']);
+ assert.deepEqual(effortOptions([c,b,a],'max').map(e=>e.id),['low','medium','high','max']);
+ assert.deepEqual(resolveEffort(x).levels.map(e=>e.id),['high','max','custom','off']);
+});
+test('default collaboration label and focusable effort help are wired beside the label',()=>{
+ const host=read('src/host-view.cjs'),css=read('src/panel.css');
+ assert.equal(JSON.parse(read('src/host-locales.json')).zh['host.settingsTeam'],'默认智能体协作');
+ assert.match(host,/host\.settingsEffort'\)\),\s*h\('button'.*dsh-qmp-help-icon/);
+ assert.match(host,/'aria-describedby': id \+ '-help'/);
+ assert.match(host,/id: id \+ '-help', role: 'tooltip'/);
+ assert.match(css,/\.dsh-qmp-help-icon:is\(:hover, :focus-visible\) \+ \.dsh-qmp-settings-help/);
 });
 test('trigger follows target default or explicitly configured compatible effort',()=>{
  for(const [target,preferred,expected] of [[b,undefined,'max'],[b,'high','high'],[c,'high','medium']]){
@@ -45,10 +63,10 @@ test('trigger uses localized provider-default labels without inventing the first
 test('trigger omits depth for unavailable metadata, unsupported models and invalid indices',()=>{
  for(const m of [undefined,{id:'plain',raw:{}}]){
   const e=effortState(m,{reasoningEffort:'high'},resolveEffort,'默认');
-  assert.deepEqual(triggerSummary('plain',e.levels,e.index,'选择模型'),{model:'plain',effort:'',text:'plain'});
+  assert.deepEqual(triggerSummary('plain',e.levels,e.index,'选择模型'),{model:'plain',channel:'',effort:'',text:'plain'});
  }
  for(const index of [-1,undefined,NaN,0.5,2,'0']) assert.equal(triggerSummary('m',[{label:'高'}],index,'选择模型').text,'m');
- assert.deepEqual(triggerSummary(undefined,[{label:'高'}],0,'选择模型'),{model:'选择模型',effort:'',text:'选择模型'});
+ assert.deepEqual(triggerSummary(undefined,[{label:'高'}],0,'选择模型'),{model:'选择模型',channel:'',effort:'',text:'选择模型'});
 });
 test('trigger retains unknown saved effort IDs rather than displaying a fallback as current',()=>{
  const e=effortState(a,{reasoningEffort:'ultra'},resolveEffort,'默认');
@@ -68,11 +86,12 @@ test('trigger preserves full long or markup-looking names as plain display data'
 });
 test('trigger source wiring uses committed index, separate depth text and full accessible summary',()=>{
  const view=read('src/view.cjs'),css=read('src/panel.css');
- assert.match(view,/triggerSummary\(modelName, levels, effortIndex, translate\('chooseModel'\), current\?\.reasoningEffort\)/);
+  assert.match(view,/triggerSummary\(modelName, levels, effortIndex, translate\('chooseModel'\), current\?\.reasoningEffort, current\?\.provider, props\.retainedLabel\)/);
+ assert.match(view,/className: 'dsh-qmp-trigger-channel' \}, trigger\.channel\) : null,\s*h\('span', \{ className: 'dsh-qmp-trigger-label' \}, \(trigger\.channel \? '· ' : ''\) \+ trigger\.model/);
  assert.match(view,/title: trigger\.text, 'aria-label': translate\('title'\) \+ ': ' \+ trigger\.text/);
  assert.match(view,/className: 'dsh-qmp-trigger-effort' \}, '· ' \+ trigger\.effort/);
  assert.match(css,/\.dsh-qmp-trigger-label \{[^}]*min-width: 0;[^}]*text-overflow: ellipsis/);
- assert.match(css,/\.dsh-qmp-trigger-effort \{[^}]*flex: 0 0 auto;[^}]*max-width: 45%/);
+ for(const part of ['channel','effort']) assert.match(css,new RegExp('\\.dsh-qmp-trigger-'+part+' \\{[^}]*min-width: 0;[^}]*text-overflow: ellipsis'));
 });
 test('team disable after model use requires confirmation, decline never writes',()=>{
  const h={lastUsed:{model:'x'}}, m={enabled:true}; assert.equal(teamDecision(m,h,false,false),'confirm');assert.equal(teamDecision(m,h,false,true),'write');assert.equal(teamDecision(m,h,true,false),'unchanged');
@@ -106,7 +125,7 @@ test('default effort labels stay short without changing effort selection',()=>{
  assert.equal(labels.zh['host.default'],'默认');assert.equal(labels.en['host.default'],'Default');
 });
 test('manifest and both language resources ship with all runtime parts',()=>{
- const pkg=JSON.parse(read('package.json'));assert.equal(pkg.engines.dsh,'0.2.2-rc.3');assert.equal(pkg.dsh.client.platform,'web');assert.equal(pkg.dsh.bundle.patch,'./cordis.patch.yml');
+ const pkg=JSON.parse(read('package.json'));assert.equal(pkg.engines.dsh,'*');assert.equal(pkg.dsh.client.platform,'web');assert.equal(pkg.dsh.bundle.patch,'./cordis.patch.yml');
  assert.equal(pkg.license,'MIT'); assert.equal(pkg.private,undefined);
   assert.equal(pkg.name,'@leonchan2840/dsh-quick-model-panel');
   assert.equal(pkg.publishConfig.access,'public');

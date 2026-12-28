@@ -1,0 +1,339 @@
+/* 双视图左栏：根节点不带 .dsh-qmp，只继承主题变量；宽度由组件内联控制，这里负责过渡与外观。 */
+.dsh-qmp .dsh-qmp-sidebar {
+  position: relative;
+  flex: 0 0 auto;
+  align-self: stretch;
+  display: block;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  max-width: none;
+  overflow: hidden;
+  color: var(--qmp-fg);
+  background: var(--qmp-bg);
+  border-inline-end: 1px solid var(--qmp-border);
+  transition: width 200ms cubic-bezier(.2, .7, .2, 1);
+}
+.dsh-qmp .dsh-qmp-sidebar.is-resizing { transition: none; }
+/* 窄窗：脱离 flex 流，变为左上角浮动菜单触发按钮，与右侧搜索框同高对齐。 */
+.dsh-qmp .dsh-qmp-sidebar.is-narrow {
+  position: absolute;
+  inset-inline-start: 8px;
+  top: 12px;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  background: transparent;
+  border: 0;
+  z-index: 10;
+  transition: none;
+}
+
+.dsh-qmp-sidebar .dsh-qmp-side-inner {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: 16px 10px 14px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--qmp-fg) 18%, transparent) transparent;
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 140ms ease;
+}
+.dsh-qmp-sidebar.is-collapsed .dsh-qmp-side-inner {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 80ms ease;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
+  margin: 0 0 8px;
+  padding-inline-start: 10px;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-caption {
+  color: var(--qmp-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-collapse,
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--qmp-muted);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-collapse:hover,
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand:hover {
+  color: var(--qmp-fg);
+  background: var(--qmp-hover);
+}
+.dsh-qmp-sidebar .dsh-qmp-side-nav { flex: none; min-width: 0; }
+
+.dsh-qmp-sidebar .dsh-qmp-side-track { position: relative; display: flex; flex-direction: column; }
+/* 选中底色单独一层，按目标条目的实测位置滑动；条目本身不再各画一块。 */
+.dsh-qmp-sidebar .dsh-qmp-side-indicator {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  z-index: 0;
+  border-radius: 7px;
+  background: var(--qmp-selected);
+  pointer-events: none;
+  transition: transform 200ms cubic-bezier(.2, .7, .2, 1), height 200ms cubic-bezier(.2, .7, .2, 1);
+  will-change: transform;
+}
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 40px;
+  margin: 0 0 3px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--qmp-fg);
+  background: transparent;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-item:last-child { margin-bottom: 0; }
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-children .dsh-qmp-side-item { padding-inline-start: 34px; }
+.dsh-qmp-sidebar .dsh-qmp-side-item[data-qmp-active="true"] .dsh-qmp-side-label { color: var(--qmp-accent); }
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item:hover {
+  color: var(--qmp-fg);
+  background: var(--qmp-hover);
+}
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-pressed="true"],
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-pressed="true"]:hover,
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-checked="true"],
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-checked="true"]:hover {
+  color: var(--qmp-accent);
+  background: transparent;
+  font-weight: 600;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-icon {
+  display: inline-flex;
+  flex: 0 0 17px;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  color: currentColor;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-icon svg { display: block; width: 16px; height: 16px; }
+.dsh-qmp-sidebar .dsh-qmp-side-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-count {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  color: var(--qmp-muted);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-item[aria-pressed="true"] .dsh-qmp-side-count,
+.dsh-qmp-sidebar .dsh-qmp-side-item[aria-checked="true"] .dsh-qmp-side-count {
+  color: inherit;
+  font-weight: 600;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-rule {
+  flex: none;
+  height: 1px;
+  margin: 10px 6px 12px;
+  border: 0;
+  background: var(--qmp-border);
+}
+
+/* 收折后的 44px 图标栏：展开按钮 + 竖排标题，不参与原导航的 Tab 顺序。 */
+.dsh-qmp-sidebar .dsh-qmp-side-rail {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding-top: 13px;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+.dsh-qmp-sidebar.is-collapsed .dsh-qmp-side-rail {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 160ms ease 90ms;
+}
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+}
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand:hover {
+  color: var(--qmp-accent);
+  background: var(--qmp-selected);
+}
+.dsh-qmp-sidebar .dsh-qmp-side-rail-label {
+  color: var(--qmp-muted);
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: .18em;
+  writing-mode: vertical-rl;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 右缘 9px 拖拽热区，不占布局；悬停、键盘聚焦与拖动时显示强调条。 */
+.dsh-qmp-sidebar .dsh-qmp-side-resizer {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-resizer::before {
+  content: '';
+  display: block;
+  width: 3px;
+  height: 32px;
+  border-radius: 99px;
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-resizer:hover::before,
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-resizer:focus-visible::before,
+.dsh-qmp .dsh-qmp-sidebar.is-resizing .dsh-qmp-side-resizer::before { background: var(--qmp-accent); }
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-resizer:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--qmp-accent));
+  outline-offset: -3px;
+  border-radius: 5px;
+}
+.dsh-qmp-sidebar.is-collapsed .dsh-qmp-side-resizer { display: none; }
+/* 拖动时全局只保留调整列宽光标，避免划过正文时选中文字。 */
+.dsh-qmp-side-resizing,
+.dsh-qmp-side-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  color: var(--qmp-fg);
+  background: var(--qmp-bg);
+  box-shadow: var(--dsw-elevation-panel, 0 0 0 1px var(--qmp-border)),
+    0 2px 8px color-mix(in srgb, var(--qmp-fg) 12%, transparent);
+  cursor: pointer;
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger:hover,
+.dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger[aria-expanded="true"] {
+  color: var(--qmp-accent);
+  box-shadow: 0 0 0 1px var(--qmp-accent),
+    0 2px 8px color-mix(in srgb, var(--qmp-fg) 12%, transparent);
+}
+.dsh-qmp-sidebar .dsh-qmp-side-trigger .dsh-qmp-side-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+.dsh-qmp-sidebar .dsh-qmp-side-trigger .dsh-qmp-side-icon svg { width: 18px; height: 18px; }
+.dsh-qmp-sidebar .dsh-qmp-side-flyout {
+  position: absolute;
+  inset-inline-start: 0;
+  top: calc(100% + 8px);
+  z-index: 2;
+  width: 232px;
+  max-width: calc(100vw - 32px);
+  max-height: min(360px, calc(100vh - 120px));
+  max-height: min(360px, calc(100dvh - 120px));
+  padding: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 12px;
+  color: var(--qmp-fg);
+  background: var(--qmp-bg);
+  box-shadow: var(--dsw-elevation-panel, 0 0 0 1px var(--qmp-border)),
+    0 10px 28px color-mix(in srgb, var(--qmp-fg) 14%, transparent);
+  transform-origin: top left;
+  animation: dsh-qmp-side-flyout-in 160ms cubic-bezier(.2, .7, .2, 1);
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--qmp-fg) 18%, transparent) transparent;
+}
+@keyframes dsh-qmp-side-flyout-in {
+  from { opacity: 0; transform: translateY(-4px) scale(.98); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dsh-qmp .dsh-qmp-sidebar,
+  .dsh-qmp-sidebar .dsh-qmp-side-inner,
+  .dsh-qmp-sidebar .dsh-qmp-side-rail,
+  .dsh-qmp-sidebar .dsh-qmp-side-indicator,
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item,
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-collapse,
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-expand,
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger,
+  .dsh-qmp-sidebar .dsh-qmp-side-resizer::before { transition: none !important; }
+  .dsh-qmp-sidebar .dsh-qmp-side-flyout { animation: none !important; }
+}
+@media (forced-colors: active) {
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-trigger,
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-flyout { outline: 1px solid CanvasText; }
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-pressed="true"],
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-item[aria-checked="true"] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+  .dsh-qmp .dsh-qmp-sidebar .dsh-qmp-side-resizer:focus-visible::before { background: Highlight; }
+}

@@ -1,6 +1,7 @@
 'use strict';
 
 const FAVORITES_KEY = 'dsh-quick-model-panel.favorites.v1';
+const MODEL_EFFORTS_KEY = 'dsh-quick-model-panel.model-efforts.v1';
 const MAX_FAVORITES = 7;
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const pairOf = value => value && text(value.provider) && text(value.id)
@@ -30,6 +31,7 @@ function normalizeModels(groups) {
 
 /** Host supplies localized names; native efforts are {id,name} objects, not string enums. */
 function levelsFor(model) {
+  if (model?.depth) return model.depth.levels;
   const efforts = model?.raw?.reasoning?.efforts;
   const result = [];
   const seen = new Set();
@@ -41,11 +43,28 @@ function levelsFor(model) {
   return result;
 }
 
+// 显示集合必须完整覆盖渠道。只按原始 ID 比较，不推断别名，也不添加关闭能力。
+function displayLevels(native, order) {
+  if (!native.length || !order?.length) return native;
+  const available = new Set(native.map(level => level.id));
+  if (native.some(level => !order.includes(level.id))) return native;
+  return order.filter(id => id !== 'off' || available.has(id)).map(id =>
+    ({ id, label:id, ...(!available.has(id) ? {disabled:true} : {}) }));
+}
+
+function checkedModel(model, order) {
+  const native = levelsFor({raw:model.raw});
+  const levels = displayLevels(native, order);
+  const id = model.raw?.reasoning?.defaultEffort;
+  const fallback = native.some(level => level.id === id) ? id : undefined;
+  return { ...model, depth:{ levels, fallback, order, source:levels === native ? 'host.dshCatalog' : 'host.enumCatalog', notice:'qmp.noEffort' } };
+}
+
 // 展示档位时区分已保存的档位和当前模型声明的默认档位。
 function resolveEffort(model, currentEffort) {
   const levels = levelsFor(model);
-  const supports = id => levels.some(level => level.id === id);
-  const advertised = model?.raw?.reasoning?.defaultEffort;
+  const supports = id => levels.some(level => !level.disabled && level.id === id);
+  const advertised = model?.depth ? model.depth.fallback : model?.raw?.reasoning?.defaultEffort;
   const fallback = supports(advertised) ? advertised : undefined;
   return { levels, fallback, effective: supports(currentEffort) ? currentEffort : fallback };
 }
@@ -58,13 +77,129 @@ function selectionFor(model, preferredEffort) {
   return { provider: pair.provider, model: pair.id, ...(effective === undefined ? {} : { reasoningEffort: effective }) };
 }
 
-function effortOptions(models) {
+// 通用偏好使用各渠道真正可选的并集，不让单个模型的灰点变成可选项。
+function effortOptions(models, savedEffort) {
   const options = new Map();
   for (const model of models) for (const level of levelsFor(model)) {
+    if (level.disabled) continue;
     // ID 是 DSH 的真实档位标识；跨渠道同一个 ID 只出现一次。
     if (!options.has(level.id)) options.set(level.id, level);
   }
-  return [...options.values()];
+  const levels = displayLevels([...options.values()], models[0]?.depth?.order);
+  if (savedEffort && !levels.some(x => x.id === savedEffort)) levels.push({id:savedEffort,label:savedEffort,disabled:true});
+  return levels;
+}
+
+// 单模型偏好优先；null 是明确的“模型默认”，旧档位不再受支持时继续回退到跨模型偏好/目标默认。
+function preferredEffort(model, local, global) {
+  const { levels, fallback } = resolveEffort(model);
+  const supports = id => levels.some(level => !level.disabled && level.id === id);
+  if (local !== undefined) {
+    if (local === null) return { levelId: fallback ?? null, source: 'model' };
+    if (typeof local === 'string' && supports(local)) return { levelId: local, source: 'model' };
+  }
+  if (typeof global === 'string' && supports(global)) return { levelId: global, source: 'global' };
+  return { levelId: fallback ?? null, source: 'default' };
+}
+
+function selectionForModelEffort(model, local, global) {
+  const choice = preferredEffort(model, local, global);
+  // 未指定就让 DSH 解析；不能把渠道默认值写成一次手动选择。
+  if (model?.depth && (choice.source === 'default' || local === null))
+    return { provider:model.provider, model:model.id };
+  return selectionFor(model, choice.levelId);
+}
+
+/**
+ * 宽面板始终展示下次切换到此模型时使用的偏好；当前会话的实际档位只在主面板和摘要中显示。
+ * overridden 只表示该模型有本地偏好记录（显式 null 也算），供界面提供重置入口。
+ */
+function modelEffortState(model, { local, global, defaultLabel = 'Default' } = {}) {
+  const { levels: real, fallback } = resolveEffort(model);
+  const overridden = local !== undefined;
+  if (!real.length) return { levels: [], index: -1, overridden };
+  const levels = fallback === undefined ? [{ id: null, label: defaultLabel }, ...real] : real.slice();
+  const levelId = preferredEffort(model, local, global).levelId;
+  return { levels, index: levels.findIndex(level => level.id === levelId), overridden };
+}
+
+/**
+ * 按 provider+模型 ID 保存单模型档位；值只能是真实档位字符串或 null（明确使用模型默认）。
+ * 读取失败不覆盖缓存，写入失败不发布半成品；损坏的旧内容等下一次显式写入时再修复。
+ */
+function createModelEfforts(storage, key = MODEL_EFFORTS_KEY) {
+  if (!text(key)) throw new TypeError('A non-empty storage key is required');
+  let last = [];
+  const copy = entries => entries.map(entry => ({ provider: entry.provider, id: entry.id, levelId: entry.levelId }));
+  const result = (ok, status, entries, persisted = false) => ({ ok, status, efforts: copy(entries), persisted });
+  function load() {
+    let raw;
+    try { raw = storage.getItem(key); }
+    catch { return { ok: false, status: 'storage-error', efforts: copy(last) }; }
+    if (raw === null) {
+      last = [];
+      return { ok: true, efforts: [] };
+    }
+    let entries = [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.version === 1 && Array.isArray(parsed.efforts)) {
+        for (const candidate of parsed.efforts) {
+          const pair = pairOf(candidate);
+          if (!pair || !(candidate.levelId === null || text(candidate.levelId))) continue;
+          const index = entries.findIndex(entry => equal(entry, pair));
+          if (index === -1) entries.push({ ...pair, levelId: candidate.levelId });
+          else entries[index] = { ...pair, levelId: candidate.levelId };
+        }
+      }
+    } catch { entries = []; }
+    last = copy(entries);
+    return { ok: true, efforts: entries };
+  }
+  function save(entries, status) {
+    try { storage.setItem(key, JSON.stringify({ version: 1, efforts: entries })); }
+    catch { return result(false, 'storage-error', last); }
+    last = copy(entries);
+    return result(true, status, entries, true);
+  }
+  function valueOf(entries, pair) {
+    return entries.find(entry => equal(entry, pair))?.levelId;
+  }
+  return {
+    read() {
+      const state = load();
+      return copy(state.efforts);
+    },
+    get(model) {
+      const pair = pairOf(model);
+      if (!pair) return undefined;
+      return valueOf(load().efforts, pair);
+    },
+    set(model, levelId) {
+      const pair = pairOf(model);
+      if (!pair) return result(false, 'invalid-model', last);
+      if (!(levelId === null || text(levelId))) return result(false, 'invalid-level', last);
+      const state = load();
+      if (!state.ok) return result(false, 'storage-error', state.efforts);
+      const index = state.efforts.findIndex(entry => equal(entry, pair));
+      if (index !== -1 && state.efforts[index].levelId === levelId) {
+        return result(true, 'unchanged', state.efforts);
+      }
+      const entries = copy(state.efforts);
+      if (index === -1) entries.push({ ...pair, levelId });
+      else entries[index] = { ...pair, levelId };
+      return save(entries, index === -1 ? 'added' : 'updated');
+    },
+    reset(model) {
+      const pair = pairOf(model);
+      if (!pair) return result(false, 'invalid-model', last);
+      const state = load();
+      if (!state.ok) return result(false, 'storage-error', state.efforts);
+      const index = state.efforts.findIndex(entry => equal(entry, pair));
+      if (index === -1) return result(true, 'absent', state.efforts);
+      return save(state.efforts.filter((_, i) => i !== index), 'removed');
+    },
+  };
 }
 
 /**
@@ -164,4 +299,5 @@ function createFavorites(storage, key = FAVORITES_KEY) {
   };
 }
 
-module.exports = { FAVORITES_KEY, MAX_FAVORITES, normalizeModels, levelsFor, resolveEffort, selectionFor, effortOptions, createFavorites };
+module.exports = { FAVORITES_KEY, MODEL_EFFORTS_KEY, MAX_FAVORITES, normalizeModels, checkedModel, levelsFor, resolveEffort, selectionFor, effortOptions, createFavorites,
+  preferredEffort, selectionForModelEffort, modelEffortState, createModelEfforts };
