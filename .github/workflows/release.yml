@@ -1,0 +1,124 @@
+name: Publish DSH plugin to npm
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已公开的最新正式版标签，例如 v1.4.0'
+        required: true
+        type: string
+      publish:
+        description: '发布至 npm（默认仅检查）'
+        type: boolean
+        default: false
+  pull_request:
+    paths: ['.github/workflows/release.yml', 'scripts/check-release.cjs']
+
+permissions:
+  contents: read
+concurrency:
+  group: market-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'leonchan2840/dsh-quick-model-panel' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      digest: ${{ steps.verify.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
+      - name: 验证正式发行、提交及附件
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/latest.json"
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then TAG=$(jq -r .tag_name "$RUNNER_TEMP/latest.json"); fi
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          jq -e --arg tag "$TAG" '.tag_name==$tag and .draft==false and .prerelease==false' "$RUNNER_TEMP/latest.json"
+          sha=$(git rev-parse "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$sha" origin/main
+          if [[ $GITHUB_EVENT_NAME == release ]]; then [[ $sha == "$GITHUB_SHA" ]]; fi
+          file="leonchan2840-dsh-quick-model-panel-${TAG#v}.tgz"
+          digest=$(jq -er --arg file "$file" '.assets[] | select(.name==$file and .state=="uploaded") | .digest' "$RUNNER_TEMP/latest.json")
+          [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+          mkdir "$RUNNER_TEMP/source" dist
+          git archive "$sha" | tar -x -C "$RUNNER_TEMP/source"
+      - name: 审核源码、构建测试、验证实际包和发行摘要
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+          DIGEST: ${{ steps.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          node scripts/check-release.cjs "$RUNNER_TEMP/source" "${TAG#v}" dist
+          echo "$DIGEST  dist/leonchan2840-dsh-quick-model-panel-${TAG#v}.tgz" | sha256sum --check -
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: checked-package
+          path: dist/*.tgz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: check
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      'id-token': write  # GitHub OIDC permission, not a stored secret
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      DIGEST: ${{ needs.check.outputs.digest }}
+      PKG: '@leonchan2840/dsh-quick-model-panel'
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: checked-package
+      - name: 校验后可信发布，禁止回退 latest 或覆盖同版本
+        run: |
+          set -euo pipefail
+          file="leonchan2840-dsh-quick-model-panel-${TAG#v}.tgz"
+          echo "$DIGEST  $file" | sha256sum --check -
+          tar -xOf "$file" package/package.json | jq -e --arg pkg "$PKG" --arg v "${TAG#v}" '.name==$pkg and .version==$v and (.private!=true) and .repository.url=="git+https://github.com/leonchan2840/dsh-quick-model-panel.git"'
+          sri="sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
+          url='https://registry.npmjs.org/@leonchan2840%2fdsh-quick-model-panel'
+          curl -fsS "$url" > registry.json
+          latest=$(jq -er '.["dist-tags"].latest' registry.json)
+          [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if jq -e --arg v "${TAG#v}" '.versions | has($v)' registry.json >/dev/null; then
+            jq -e --arg v "${TAG#v}" --arg sri "$sri" '.versions[$v].dist.integrity==$sri and .["dist-tags"].latest==$v' registry.json
+            echo 'Identical release already on npm.'
+            exit 0
+          fi
+          [[ $(printf '%s\n' "$latest" "${TAG#v}" | sort -V | tail -1) == "${TAG#v}" ]]
+          npm publish "./$file" --registry=https://registry.npmjs.org/ --ignore-scripts --access public --tag latest --provenance
+          for delay in 0 5 15 30; do
+            sleep "$delay"
+            if curl -fsS "$url/latest" | jq -e --arg v "${TAG#v}" --arg sri "$sri" '.version==$v and .dist.integrity==$sri'; then exit 0; fi
+          done
+          echo 'Check npm registry propagation before retrying.' >&2
+          exit 1
