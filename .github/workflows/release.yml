@@ -82,7 +82,7 @@ jobs:
     needs: check
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       'id-token': write  # GitHub OIDC permission, not a stored secret
@@ -118,7 +118,15 @@ jobs:
           npm publish "./$file" --registry=https://registry.npmjs.org/ --ignore-scripts --access public --tag latest --provenance
           for delay in 0 5 15 30; do
             sleep "$delay"
-            if curl -fsS "$url/latest" | jq -e --arg v "${TAG#v}" --arg sri "$sri" '.version==$v and .dist.integrity==$sri'; then exit 0; fi
+            if curl -fsS "$url/latest" | jq -r .version | grep -Fxq "${TAG#v}"; then break; fi
+          done
+          # npm 可能先公布版本元数据，再完成附件复制到 CDN；下载实际文件验证后再判定成功。
+          for delay in 0 15 30 60 90 120 180; do
+            sleep "$delay"
+            if curl -fsSL "$url/-/dsh-quick-model-panel-${TAG#v}.tgz" -o published.tgz; then
+              actual="sha512-$(openssl dgst -sha512 -binary published.tgz | openssl base64 -A)"
+              if [[ $actual == "$sri" ]]; then echo 'Downloaded npm tarball matches verified attachment.'; exit 0; fi
+            fi
           done
           echo 'Check npm registry propagation before retrying.' >&2
           exit 1
