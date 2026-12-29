@@ -82,7 +82,7 @@ jobs:
     needs: check
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: read
       'id-token': write  # GitHub OIDC permission, not a stored secret
@@ -111,14 +111,20 @@ jobs:
           [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if jq -e --arg v "${TAG#v}" '.versions | has($v)' registry.json >/dev/null; then
             jq -e --arg v "${TAG#v}" --arg sri "$sri" '.versions[$v].dist.integrity==$sri and .["dist-tags"].latest==$v' registry.json
-            echo 'Identical release already on npm.'
-            exit 0
+            echo 'Identical release already registered; verifying download only.'
+          else
+            [[ $(printf '%s\n' "$latest" "${TAG#v}" | sort -V | tail -1) == "${TAG#v}" ]]
+            npm publish "./$file" --registry=https://registry.npmjs.org/ --ignore-scripts --access public --tag latest --provenance
           fi
-          [[ $(printf '%s\n' "$latest" "${TAG#v}" | sort -V | tail -1) == "${TAG#v}" ]]
-          npm publish "./$file" --registry=https://registry.npmjs.org/ --ignore-scripts --access public --tag latest --provenance
-          for delay in 0 5 15 30; do
+          # npm 可能先公布版本元数据，再完成附件复制到 CDN；下载实际文件验证后再判定成功。
+          tarball="https://registry.npmjs.org/$PKG/-/${PKG#*/}-${TAG#v}.tgz"
+          for delay in 0 15 30 60 90 120 180 180 180; do
             sleep "$delay"
-            if curl -fsS "$url/latest" | jq -e --arg v "${TAG#v}" --arg sri "$sri" '.version==$v and .dist.integrity==$sri'; then exit 0; fi
+            if curl -fsS --max-time 15 "$url/latest" | jq -e --arg v "${TAG#v}" --arg sri "$sri" --arg t "$tarball" '.version==$v and .dist.integrity==$sri and .dist.tarball==$t' &&
+              curl -fsS --max-time 30 "$tarball" -o published.tgz; then
+              echo "$DIGEST  published.tgz" | sha256sum --check -
+              exit 0
+            fi
           done
           echo 'Check npm registry propagation before retrying.' >&2
           exit 1
