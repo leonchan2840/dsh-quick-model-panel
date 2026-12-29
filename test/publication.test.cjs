@@ -39,13 +39,12 @@ test('build reads the manifest name instead of baking a local package scope into
   assert.ok(!result.includes('@local/dsh-quick-model-panel'));
 });
 
-test('README separates GitHub distribution from the available npm release', () => {
+test('README links the market and documents the published npm release', () => {
   const readme = read('README.md');
   assert.ok(readme.includes(`refs/tags/v${pkg.version}.zip`));
-  assert.ok(readme.includes('### 从 npm 安装（1.3.0）'));
-  assert.ok(readme.includes(`dsh plugin --profile desktop add ${pkg.name}@1.3.0`));
-  // npm 已公开的 1.3.0 不可被本地候选覆盖，避免把尚未发布的版本写成安装命令。
-  assert.ok(!readme.includes(`dsh plugin --profile desktop add ${pkg.name}@${pkg.version}`));
+  assert.ok(readme.includes('https://dshopen.org/index.json'));
+  assert.ok(readme.includes(`dsh plugin --profile desktop add ${pkg.name}@1.4.0`));
+  assert.ok(!readme.includes('本次 GitHub 发行没有更新 npm'));
   assert.ok(!readme.includes('当前公开版本 1.2.1'));
 });
 
@@ -54,8 +53,10 @@ test('release includes real screenshot resources and no installation lifecycle s
   assert.equal(pkg.publishConfig.registry, 'https://registry.npmjs.org/');
   for (const name of ['preinstall', 'install', 'postinstall', 'prepare']) assert.equal(pkg.scripts[name], undefined);
   assert.deepEqual(pkg.dependencies, { '@deepseek-ai/schemastery': '3.19.0' });
-  // 用户要求原图完整使用：固定上传文件哈希，避免以后无意裁切或重编码。
+  // 固定已审核的公开副本，防止误换成含账户金额的原始截图。
   const screenshotHashes = {
+    'panel-settings-1.4.jpg': 'b437bce5047b6efe33f7e121775cd5266776e1be7cc2102c081b08cfb0675612',
+    'all-models-1.4.jpg': 'ec56f49ba8c466d2100d7ac6d228a1eefea4b03caa2a5de74be1e9af0b9f9bb7',
     'panel-overview-1.3.jpg': '2ac49956b3c50ec942ab5235dc4c06bda4538dd2c990401356b5ce6046e2ac1f',
     'settings-1.3.jpg': '80dfc77f7f4295bc56e97e3bbc814444a89a0c4cd3aa7344d99f021ce933236e',
     'all-models-1.3.jpg': '03b6c4c0962c495d5b59032b3ea1ed89d7348eb118fb176cc1e119ee0cf7ac7e',
