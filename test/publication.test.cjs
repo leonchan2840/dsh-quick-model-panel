@@ -43,7 +43,8 @@ test('README links the market and documents the published npm release', () => {
   const readme = read('README.md');
   assert.ok(readme.includes(`refs/tags/v${pkg.version}.zip`));
   assert.ok(readme.includes('https://dshopen.org/index.json'));
-  assert.ok(readme.includes(`dsh plugin --profile desktop add ${pkg.name}@1.4.0`));
+  assert.ok(readme.includes(`dsh plugin --profile desktop add ${pkg.name}@${pkg.version}`));
+  assert.ok(readme.includes(`更新到 ${pkg.version}`));
   assert.ok(!readme.includes('本次 GitHub 发行没有更新 npm'));
   assert.ok(!readme.includes('当前公开版本 1.2.1'));
 });

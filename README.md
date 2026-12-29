@@ -36,15 +36,19 @@
 
 ### 插件市场或 npm
 
-使用 [DSH Open 社区索引](https://dshopen.org/index.json) 时，搜索「DSH 模型快捷面板」，核对包名和版本。若市场尚未同步到 1.4.0，可通过 DSH 命令行直接安装 npm 正式包（把 `desktop` 换成使用的 profile）：
+使用 [DSH Open 社区索引](https://dshopen.org/index.json) 时，在「插件 → 发现」搜索「DSH 模型快捷面板」，核对包名和版本。
+
+**已安装 npm 旧版？** 在 DSH 0.3.0-rc.5 中，点「有新版本」进入已安装详情，在「版本」下点「重新检查」，选择「更新到 1.4.1」。更新后若仍停用，请启用正式版。若之前使用本地试用版，请先停用试用版，不必删除本地目录。
+
+首次安装也可以使用 DSH 命令行（把 `desktop` 换成当前使用的 profile）：
 
 ```sh
-dsh plugin --profile desktop add @leonchan2840/dsh-quick-model-panel@1.4.0
+dsh plugin --profile desktop add @leonchan2840/dsh-quick-model-panel@1.4.1
 ```
 
 ### 从 GitHub 安装本地目录
 
-1. 下载 [v1.4.0 ZIP](https://github.com/leonchan2840/dsh-quick-model-panel/archive/refs/tags/v1.4.0.zip)，或从 [GitHub Release](https://github.com/leonchan2840/dsh-quick-model-panel/releases/tag/v1.4.0) 下载并解压 `.tgz`。
+1. 下载 [v1.4.1 ZIP](https://github.com/leonchan2840/dsh-quick-model-panel/archive/refs/tags/v1.4.1.zip)，或从 [GitHub Release](https://github.com/leonchan2840/dsh-quick-model-panel/releases/tag/v1.4.1) 下载并解压 `.tgz`。
 2. 解压到固定位置，在含 `package.json` 的目录运行 `npm install --ignore-scripts --no-package-lock` 安装 Host 依赖。已包含客户端构建产物，无需编译。若装有旧版，请先停用旧版。
 3. 在 DSH 的 **「插件」** 页面选择 **添加本地目录**，选中解压后含有 [package.json](./package.json) 的那一层目录，安装并启用。
 4. 刷新 DSH 页面，点击输入框原来的**模型按钮**，即可打开快捷面板。
@@ -142,6 +146,7 @@ node --test
 <details>
 <summary><strong>开发迭代记录与设计参考</strong></summary>
 
+- **1.4.1**：更新随包说明和两张实机截图，补充市场安装与旧版升级步骤。插件功能与 1.4.0 相同。
 - **1.4.0**：兼容 DSH 0.3，保留 0.2 接口；增加宽面板、按渠道和型号保存的思考偏好、动态刻度、渠道余量和中英文切换。
 - **1.3.0**：增加齿轮右侧设置面板与后续新会话团队/深度默认值；修复复用空白草稿、手动改动保护与保存竞态。切换模型使用目标模型默认深度，不继承旧档。
 - **1.2.1**：主面板改为自然高度；入口显示当前模型与思考深度；修复旧请求误关新搜索层与历史档位显示边界；合并重复逻辑，补充安全检查和 MIT 许可。

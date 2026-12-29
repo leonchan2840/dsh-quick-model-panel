@@ -1,6 +1,6 @@
 {
   "name": "@leonchan2840/dsh-quick-model-panel",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "license": "MIT",
   "type": "module",
   "description": "Keep favorite models, reasoning effort and agent teams in one persistent DSH panel, with fewer menu clicks and less scrolling.",
