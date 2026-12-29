@@ -7,6 +7,8 @@ const {gunzipSync} = require('node:zlib');
 
 // 只放行已审核的文件；扫描结果不打印匹配原文。图片变化必须重新人工看图。
 const assets = new Map([
+  ['panel-settings-1.4.jpg','b437bce5047b6efe33f7e121775cd5266776e1be7cc2102c081b08cfb0675612'],
+  ['all-models-1.4.jpg','ec56f49ba8c466d2100d7ac6d228a1eefea4b03caa2a5de74be1e9af0b9f9bb7'],
   ['all-models-1.3.jpg','03b6c4c0962c495d5b59032b3ea1ed89d7348eb118fb176cc1e119ee0cf7ac7e'],
   ['panel-overview-1.3.jpg','2ac49956b3c50ec942ab5235dc4c06bda4538dd2c990401356b5ce6046e2ac1f'],
   ['settings-1.3.jpg','80dfc77f7f4295bc56e97e3bbc814444a89a0c4cd3aa7344d99f021ce933236e'],
